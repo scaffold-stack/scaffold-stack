@@ -295,6 +295,14 @@ mod tests {
 
     #[tokio::test]
     async fn unreachable_node_still_requires_clarity_7_on_public_networks() {
+        // The shell settings are set once per test binary, and the failed lookup below logs
+        // through them. Set the same quiet mode as ui::tests so test order cannot matter.
+        stacksdapp_shell::init(stacksdapp_shell::Shell {
+            verbosity: 0,
+            quiet: true,
+            format: stacksdapp_shell::Format::Human,
+            color: stacksdapp_shell::ColorMode::Never,
+        });
         let dir = std::env::temp_dir().join(format!("epochs-offline-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
