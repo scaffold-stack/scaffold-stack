@@ -49,7 +49,7 @@ Refresh npm deps, regenerate bindings, refresh git hooks and agent skill. Non-de
 
 ### `stacksdapp doctor`
 
-Checks Rust 1.75+, Node 20+, Clarinet 3.23+ (C6 devnet), Docker (for devnet), git hooks path.
+Checks Rust 1.75+, Node 20+, Clarinet 4.3+ (Clarity 7 / epoch 4.1), Docker (for devnet), git hooks path, and lists contracts below Clarity 7.
 
 | Flag | Description |
 |------|-------------|
@@ -148,7 +148,7 @@ Example: `stacksdapp doctor --json`
 |------|---------|
 | Rust | 1.75+ |
 | Node.js | 20+ |
-| Clarinet | 3.23+ (C6 devnet) |
+| Clarinet | 4.3+ (Clarity 7 / epoch 4.1) |
 | Docker | Devnet only |
 | Wallet | Leather or Xverse for testnet/mainnet UI |
 

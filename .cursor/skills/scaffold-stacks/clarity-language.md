@@ -21,7 +21,7 @@ Scaffold Stacks handles deploy, bindings, and frontend — **you still write Cla
 
 ```bash
 # edit contracts/contracts/my-contract.clar
-stacksdapp check          # Clarinet type-check + check_checker
+stacksdapp check          # Clarinet type-check + linter
 stacksdapp test           # Vitest + initSimnet in contracts/tests/
 stacksdapp generate       # refresh frontend hooks
 stacksdapp deploy --network testnet --yes
@@ -81,7 +81,7 @@ Public functions return `(response T uint)` — success `(ok value)` or error `(
 |------|---------|
 | `tx-sender` | Principal that signed the transaction |
 | `contract-caller` | Immediate caller (another contract if applicable) |
-| `as-contract?` | Run as the contract on Clarity 6. Pass an allowance such as `((with-stx amount))`. Bare `as-contract` does not resolve. |
+| `as-contract?` | Run as the contract (Clarity 6+). Pass an allowance such as `((with-stx amount))`. Bare `as-contract` does not resolve. |
 
 ### Fungible tokens (SIP-010 building blocks)
 
@@ -154,11 +154,11 @@ More: [Clarinet testing guide](https://docs.stacks.co/clarinet/testing-with-clar
 - Contracts are **immutable** after deploy — test thoroughly first
 - Use `asserts!` / `try!` — never ignore error paths
 - Prefer explicit access control (`tx-sender`, `contract-owner`)
-- Run [check_checker](https://docs.stacks.co/clarinet/check-checker.md) — enabled in scaffold `Clarinet.toml` by default
+- Read `stacksdapp check` linter output. Clarinet 4 replaced check_checker with lints configured under `[linter.lints]` in `Clarinet.toml` (`[repl.analysis]` is ignored)
 
 ## Clarity versions in scaffold
 
-New projects default to **Clarity 6** (`epoch = "4.0"`). See [clarity-versions.md](clarity-versions.md) for C5/C4 downgrades.
+New projects default to **Clarity 7** (`epoch = "4.1"`), the only version testnet and mainnet accept for new contracts since Stacks 4.1. See [clarity-versions.md](clarity-versions.md) for what Clarity 7 type-checks more strictly.
 
 ## Related skill files
 

@@ -96,8 +96,9 @@ enum Commands {
         /// Template to use
         #[arg(long, default_value = "blank", value_parser = ["blank", "sip010", "sip009"])]
         template: String,
-        /// Clarity language version for the new contract (default 6; use 5 for legacy contracts)
-        #[arg(long, default_value_t = 6, value_parser = clap::value_parser!(u8).range(4..=6))]
+        /// Clarity language version for the new contract (default 7). Since Stacks 4.1, testnet
+        /// and mainnet accept new contracts only as Clarity 7; 4–6 remain for simnet tests.
+        #[arg(long, default_value_t = stacksdapp_scaffold::DEFAULT_CLARITY_VERSION, value_parser = clap::value_parser!(u8).range(4..=7))]
         clarity_version: u8,
     },
     /// Remove a contract, its test, and its Clarinet.toml entry, then regenerate bindings
@@ -223,6 +224,9 @@ async fn dispatch(cli: Cli) -> Result<()> {
         } => {
             // Bare `stacksdapp dev` is the Clarinet toolchain. A network flag
             // starts only the frontend, including `--network devnet`.
+            if network.is_none() {
+                require_clarinet()?;
+            }
             stacksdapp_process_supervisor::dev(network.as_deref(), auto_deploy, keep_state).await
         }
         Commands::Generate { watch } => run_generate(watch).await,
@@ -263,6 +267,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             no_auto_version,
         } => {
             let network = resolve_default_network(network.as_deref())?;
+            require_clarinet()?;
             let outcome = stacksdapp_deployer::deploy(
                 &network,
                 contract.as_deref(),
@@ -300,7 +305,10 @@ async fn dispatch(cli: Cli) -> Result<()> {
             Ok(())
         }
         Commands::Test => run_test().await,
-        Commands::Check => run_check().await,
+        Commands::Check => {
+            require_clarinet()?;
+            run_check().await
+        }
         Commands::Clean { force } => run_clean(force).await,
         Commands::Doctor { strict } => doctor::run(strict).await,
         Commands::Upgrade => {
@@ -311,6 +319,14 @@ async fn dispatch(cli: Cli) -> Result<()> {
             Ok(())
         }
         Commands::Completions { shell } => print_completions(shell),
+    }
+}
+
+/// Commands that run Clarinet need a version that understands epoch 4.1 / Clarity 7.
+fn require_clarinet() -> Result<()> {
+    match stacksdapp_deployer::clarinet_requirement_problem() {
+        Some(problem) => Err(anyhow::Error::new(CliError::Prerequisite(problem))),
+        None => Ok(()),
     }
 }
 
@@ -619,7 +635,7 @@ async fn run_check() -> Result<()> {
         .spawn()
         .map_err(|_| {
             CliError::Prerequisite(
-                "clarinet is required. Install: brew install clarinet OR cargo install clarinet"
+                "clarinet is required. Install: brew install clarinet, or download a release from https://github.com/stx-labs/clarinet/releases"
                     .into(),
             )
         })?;

@@ -92,19 +92,14 @@ Requires Docker Desktop.
 
 ```bash
 stacksdapp doctor
-stacksdapp dev --auto-deploy
+stacksdapp dev                              # terminal 1: Clarinet devnet (leave running)
+stacksdapp deploy --network devnet --yes    # terminal 2: waits for epoch 4.1, then deploys
+stacksdapp dev --network devnet             # terminal 3: Next.js + contract watcher
 ```
 
-- Boots Clarinet devnet + Next.js + file watcher
-- `--auto-deploy` deploys contracts once `:20443` is healthy (recommended)
+- Requires Clarinet 4.3+ (stacks-node 4.1.0) and Docker
+- Clarity 7 contracts wait for epoch 4.1 (burn 170 on Clarinet's default schedule)
 - Devnet mnemonics in `settings/Devnet.toml` are public — devnet only
-
-**Deploy separately:**
-
-```bash
-stacksdapp dev                    # terminal 1
-stacksdapp deploy --network devnet --yes   # terminal 2, soon after boot
-```
 
 Guide: https://scaffoldstacks.mintlify.app/local-devnet.md
 

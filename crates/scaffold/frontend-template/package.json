@@ -13,10 +13,13 @@
     "react": "^18",
     "react-dom": "^18",
     "@stacks/connect": "^8",
-    "@stacks/transactions": "^7",
+    "@stacks/transactions": "^7.8.0",
     "@stacks/network": "^7",
     "pino-pretty": "^11",
-    "jotai": "^2.19.0"
+    "jotai": "^2.19.0",
+    "@stacks/common": "^7.6.0",
+    "@scure/bip32": "^1.7.0",
+    "@scure/bip39": "^1.6.0"
   },
   "devDependencies": {
     "typescript": "^5",
@@ -26,7 +29,7 @@
     "@types/node": "^20",
     "@types/react": "^18",
     "@types/react-dom": "^18",
-    "@stacks/clarinet-sdk": "3.21.0",
+    "@stacks/clarinet-sdk": "4.3.0",
     "vitest": "^4.1.8"
   }
 }

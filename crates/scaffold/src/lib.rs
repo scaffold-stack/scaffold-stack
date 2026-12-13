@@ -18,8 +18,10 @@ use which::which;
 static FRONTEND_TEMPLATE: Dir = include_dir!("$CARGO_MANIFEST_DIR/frontend-template");
 static AGENT_SKILL_TEMPLATE: Dir = include_dir!("$CARGO_MANIFEST_DIR/agent-skill-template");
 
-/// Default Clarity language version for newly scaffolded contracts (Clarity 6 / epoch 4.0).
-pub const DEFAULT_CLARITY_VERSION: u8 = 6;
+/// Default Clarity language version for newly scaffolded contracts (Clarity 7 / epoch 4.1).
+pub const DEFAULT_CLARITY_VERSION: u8 = 7;
+/// Epoch that introduced [`DEFAULT_CLARITY_VERSION`] (Stacks 4.1, SIP-046).
+pub const DEFAULT_EPOCH: &str = "4.1";
 
 const CONTRACTS_PACKAGE_LOCK: &str = include_str!("../contracts-template/package-lock.json");
 
@@ -32,12 +34,12 @@ const DEFAULT_CONTRACTS_PACKAGE_JSON: &str = r#"{
     "test:report": "vitest run -- --coverage --costs"
   },
   "devDependencies": {
-    "@stacks/clarinet-sdk": "3.23.1",
-    "@stacks/transactions": "7.6.0",
+    "@stacks/clarinet-sdk": "4.3.0",
+    "@stacks/transactions": "7.8.0",
     "@types/node": "^24",
     "typescript": "^5",
     "vitest": "^4.1.8",
-    "vitest-environment-clarinet": "^3.0.0"
+    "vitest-environment-clarinet": "^4.0.0"
   }
 }
 "#;
@@ -138,8 +140,8 @@ sbtc_balance = 1_000_000_000
 derivation = "m/44'/5757'/0'/0/0"
 
 [devnet]
-# Clarinet 3.23+ epoch-4.0 snapshot requires default PoX stacking orders (wallet_1–3 below).
-# Do not remove them or override epoch_* heights — that disables the burn-163 snapshot.
+# Clarinet's devnet snapshot requires the default PoX stacking orders (wallet_1–3 below).
+# Do not remove them or override epoch_* heights. Clarinet 4.3+ activates epoch 4.1 at burn 170.
 disable_bitcoin_explorer = true
 disable_stacks_explorer = true
 disable_stacks_api = true
@@ -721,14 +723,10 @@ telemetry = false
 cache_dir = "./.cache"
 requirements = []
 
-[repl.analysis]
-passes = ["check_checker"]
-check_checker = {{ trusted_sender = false, trusted_caller = false, callee_filter = false }}
-
 [contracts.counter]
 path = "contracts/counter.clar"
 clarity_version = {DEFAULT_CLARITY_VERSION}
-epoch = "4.0"
+epoch = "{DEFAULT_EPOCH}"
 "#
         ),
     )
@@ -1049,8 +1047,9 @@ fn ensure_success(status: std::process::ExitStatus, command: &str) -> Result<()>
 
 fn default_epoch_for_clarity(clarity_version: u8) -> &'static str {
     match clarity_version {
+        7 => DEFAULT_EPOCH,
         6 => "4.0",
-        // Pin C5/C4 to explicit epochs — Clarinet 3.23+ treats "latest" as 4.0 (burn 163).
+        // Pin older versions to the epoch that introduced them.
         5 => "3.4",
         _ => "3.0",
     }
@@ -1058,11 +1057,22 @@ fn default_epoch_for_clarity(clarity_version: u8) -> &'static str {
 
 fn validate_clarity_version(version: u8) -> Result<()> {
     match version {
-        4..=6 => Ok(()),
+        4..=7 => Ok(()),
         _ => Err(anyhow!(
-            "Unsupported clarity version {version} (supported: 4, 5, 6)"
+            "Unsupported clarity version {version} (supported: 4, 5, 6, 7)"
         )),
     }
+}
+
+/// Since Stacks 4.1 (epoch 4.1) a node accepts new contracts only as Clarity 7.
+/// Older versions still type-check and run in simnet tests.
+fn older_clarity_deploy_note(clarity_version: u8) -> Option<String> {
+    (clarity_version < DEFAULT_CLARITY_VERSION).then(|| {
+        format!(
+            "Clarity {clarity_version} runs in simnet tests, but testnet and mainnet accept only Clarity 7 \
+             for new contracts since Stacks 4.1. Set clarity_version = 7 and epoch = \"{DEFAULT_EPOCH}\" before you deploy."
+        )
+    })
 }
 
 /// Remove a contract added to this project: source, test, Clarinet.toml entry, then regenerate.
@@ -1212,6 +1222,9 @@ pub async fn add_contract(name: &str, template: &str, clarity_version: u8) -> Re
         stacksdapp_shell::kv("Clarity", &version_label);
     }
     println!();
+    if let Some(note) = older_clarity_deploy_note(clarity_version) {
+        stacksdapp_shell::warn(note);
+    }
 
     // ── Template Selection ───────────────────────────────────────────────────
     let (contract_source, test_source, contract_id) = match template {
@@ -1409,6 +1422,8 @@ describe("{name} FT", () => {{
 (define-constant ERR_SOLD_OUT (err u300))
 
 (define-read-only (get-last-token-id) (ok (var-get last-token-id)))
+;; SIP-009 requires the token-id parameter; this collection shares one base URI.
+;; #[allow(unused_binding)]
 (define-read-only (get-token-uri (token-id uint)) (ok (some (var-get base-uri))))
 (define-read-only (get-owner (token-id uint)) (ok (nft-get-owner? {name} token-id)))
 
@@ -1705,7 +1720,7 @@ async fn ensure_prerequisites() -> Result<()> {
     }
     if which("clarinet").is_err() {
         return Err(anyhow!(
-            "\x1b[31m✗\x1b[0m clarinet is required.\n  Install (mac): brew install clarinet  OR for linux go to https://docs.stacks.co/get-started/developer-quickstart#source for guide"
+            "\x1b[31m✗\x1b[0m clarinet 4.3+ is required.\n  Install: brew install clarinet, or download a release from https://github.com/stx-labs/clarinet/releases"
         ));
     }
     Ok(())
@@ -2002,12 +2017,23 @@ path = \"contracts/counter-v2.clar\"
     }
 
     #[test]
-    fn clarity_version_defaults_to_six() {
-        assert_eq!(DEFAULT_CLARITY_VERSION, 6);
+    fn clarity_version_defaults_to_seven() {
+        assert_eq!(DEFAULT_CLARITY_VERSION, 7);
+        assert_eq!(DEFAULT_EPOCH, "4.1");
+    }
+
+    #[test]
+    fn older_clarity_versions_carry_a_deploy_note() {
+        assert!(older_clarity_deploy_note(7).is_none());
+        for version in 4..=6 {
+            let note = older_clarity_deploy_note(version).expect("note");
+            assert!(note.contains("Clarity 7"));
+        }
     }
 
     #[test]
     fn default_epoch_for_clarity_version() {
+        assert_eq!(default_epoch_for_clarity(7), "4.1");
         assert_eq!(default_epoch_for_clarity(6), "4.0");
         assert_eq!(default_epoch_for_clarity(5), "3.4");
         assert_eq!(default_epoch_for_clarity(4), "3.0");
@@ -2018,8 +2044,9 @@ path = \"contracts/counter-v2.clar\"
         assert!(validate_clarity_version(4).is_ok());
         assert!(validate_clarity_version(5).is_ok());
         assert!(validate_clarity_version(6).is_ok());
+        assert!(validate_clarity_version(7).is_ok());
         assert!(validate_clarity_version(3).is_err());
-        assert!(validate_clarity_version(7).is_err());
+        assert!(validate_clarity_version(8).is_err());
     }
 
     #[test]

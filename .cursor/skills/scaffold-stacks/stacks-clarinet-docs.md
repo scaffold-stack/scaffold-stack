@@ -20,11 +20,12 @@ Scaffold wraps Clarinet via **`stacksdapp check`**, **`test`**, **`deploy`**, an
 
 | Tool | Version | Why |
 |------|---------|-----|
-| **Clarinet** | **3.23+** | Clarity 6 devnet / epoch 4.0 snapshot (burn ≥ 163) |
-| `@stacks/clarinet-sdk` | **3.23.1** | Matches Clarinet in `contracts/package.json` |
-| Default contract | Clarity **6**, epoch **4.0** | See [clarity-versions.md](clarity-versions.md) |
+| **Clarinet** | **4.3+** | Epoch 4.1 / Clarity 7; devnet runs stacks-node 4.1.0 (epoch 4.1 at burn 170) |
+| `@stacks/clarinet-sdk` | **4.3.0** | Matches Clarinet in `contracts/package.json` and `frontend/package.json` |
+| `@stacks/transactions` | **7.8.0+** | Sends Clarity 7 as an unversioned publish |
+| Default contract | Clarity **7**, epoch **4.1** | See [clarity-versions.md](clarity-versions.md) |
 
-`stacksdapp doctor` warns if Clarinet is below 3.23.
+`stacksdapp doctor` fails if Clarinet is below 4.3, and `check`, `deploy`, and `dev` refuse to run.
 
 ## Testing (Vitest + simnet)
 
@@ -62,11 +63,11 @@ const { result } = simnet.callPublicFn(
 
 | Topic | Doc |
 |-------|-----|
-| check_checker | [Validation and Analysis](https://docs.stacks.co/clarinet/validation-and-analysis.md) |
+| Linter | [Validation and Analysis](https://docs.stacks.co/clarinet/validation-and-analysis.md) |
 | Formatter | [Clarity Formatter](https://docs.stacks.co/clarinet/clarity-formatter.md) |
 | Contract interaction | [Contract Interaction](https://docs.stacks.co/clarinet/contract-interaction.md) |
 
-Scaffold enables check_checker in `Clarinet.toml` by default.
+New projects use Clarinet's default lints. Clarinet 4 removed check_checker and ignores `[repl.analysis]`; configure lints under `[linter.lints]` and `[linter.groups]`.
 
 ## Deployment
 
@@ -111,6 +112,6 @@ Shorter cheat sheet: [clarity-language.md](clarity-language.md)
 
 ## Agent rules
 
-- Clarinet **3.23+** for Clarity 6 devnet — see [troubleshooting.md](troubleshooting.md) if devnet stalls
-- C5 contracts need epoch **3.4**, not 4.0 — [clarity-versions.md](clarity-versions.md)
+- Clarinet **4.3+** for Clarity 7 — see [troubleshooting.md](troubleshooting.md) if devnet stalls
+- New contracts on testnet/mainnet must be Clarity 7 (epoch **4.1**) — [clarity-versions.md](clarity-versions.md)
 - For doc gaps, fetch [llms.txt](https://docs.stacks.co/llms.txt) → Clarinet section

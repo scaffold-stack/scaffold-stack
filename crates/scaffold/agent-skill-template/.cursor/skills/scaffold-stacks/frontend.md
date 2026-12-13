@@ -410,6 +410,8 @@ function MyButton() {
 
 Public hooks poll `${nodeUrl}/extended/v1/tx/{txid}` until success/abort (respects `NEXT_PUBLIC_HIRO_API_KEY`).
 
+On devnet there is no Hiro API, so `readDevnetTxStatus` in `src/lib/devnet.ts` waits for the sender nonce to pass the tx, then replays recent blocks (`/v3/blocks/replay/:block_id` with Clarinet's devnet token `12345`) to read the result. An `(err …)` result, a runtime error, or a failed post-condition reports `abort_by_response` with the message in `txStatusError`, as on testnet. If the node cannot replay blocks, a mined tx reports `success`.
+
 Read-only hooks resolve on `call()` — no txid polling.
 
 ### Composing multiple hooks

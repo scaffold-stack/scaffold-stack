@@ -4,14 +4,19 @@ import { HDKey } from '@scure/bip32';
 import { mnemonicToSeedSync } from '@scure/bip39';
 import { bytesToHex } from '@stacks/common';
 import {
+  ClarityType,
   ClarityValue,
   PostConditionMode,
   broadcastTransaction,
+  cvToString,
+  hexToCV,
   makeContractCall,
   privateKeyToAddress,
 } from '@stacks/transactions';
 import { getDevnetCoreNetwork, scaffoldConfig, devnetCoreBaseUrl } from '../scaffold.config';
 
+/** 0.1 STX: well above the 1 microSTX/byte relay minimum for any contract call. */
+const DEVNET_CONTRACT_CALL_FEE = 100_000n;
 const DERIVATION_PATH = "m/44'/5757'/0'/0/0";
 const STORAGE_KEY = 'stacksdapp.devnet.burner';
 
@@ -125,11 +130,20 @@ export function formatStx(micro: bigint): string {
   return `${whole.toString()}.${fracText} STX`;
 }
 
+/** Devnet RPC calls give up after this long, so one stalled request cannot freeze a status poll. */
+const DEVNET_RPC_TIMEOUT_MS = 15_000;
+
+function devnetRpc(path: string, init: RequestInit = {}): Promise<Response> {
+  return fetch(`${devnetCoreBaseUrl()}${path}`, {
+    cache: 'no-store',
+    ...init,
+    signal: AbortSignal.timeout(DEVNET_RPC_TIMEOUT_MS),
+  });
+}
+
 export async function fetchDevnetBalance(address: string): Promise<string | null> {
   try {
-    const response = await fetch(`${devnetCoreBaseUrl()}/v2/accounts/${address}?proof=0`, {
-      cache: 'no-store',
-    });
+    const response = await devnetRpc(`/v2/accounts/${address}?proof=0`);
     if (!response.ok) return null;
     const body = await response.json();
     const micro = parseMicrostacks(body?.balance);
@@ -145,51 +159,122 @@ export type DevnetTxPoll =
   | { state: 'abort'; message: string }
   | { state: 'error'; message: string };
 
-/** Nonce the broadcast used. Core has no tx-index by default, so inclusion is "account nonce moved past this". */
+/** Nonce each broadcast used, so a poll can tell when the tx is mined without an index. */
 const inflightNonces = new Map<string, { sender: string; nonce: bigint }>();
 
 export function trackDevnetTx(txid: string, sender: string, nonce: bigint) {
-  inflightNonces.set(txid, { sender, nonce });
+  inflightNonces.set(normalizeTxid(txid), { sender, nonce });
 }
 
-export function devnetInclusionStatus(accountNonce: bigint, txNonce: bigint): DevnetTxPoll {
-  return accountNonce > txNonce ? { state: 'success' } : { state: 'pending' };
+/** The sender's account nonce moves past the tx nonce once a block includes the tx. */
+export function devnetTxIncluded(accountNonce: bigint, txNonce: bigint): boolean {
+  return accountNonce > txNonce;
 }
 
-function interpretTxBody(body: unknown): DevnetTxPoll | null {
-  if (!body || typeof body !== 'object') return null;
-  const record = body as {
-    tx_status?: unknown;
-    status?: unknown;
-    tx_result?: { repr?: unknown };
-    error?: unknown;
-    reason?: unknown;
-  };
-  const status = String(record.tx_status ?? record.status ?? '').toLowerCase();
-  if (status.includes('success')) return { state: 'success' };
-  if (status.includes('abort')) {
-    const repr = record.tx_result?.repr;
-    return {
-      state: 'abort',
-      message: typeof repr === 'string' && repr.length > 0 ? repr : 'Transaction aborted.',
-    };
+function normalizeTxid(txid: string): string {
+  return txid.toLowerCase().replace(/^0x/, '');
+}
+
+/**
+ * Clarinet's devnet always runs stacks-node with `[connection_options] auth_token = "12345"`.
+ * The block replay endpoint (`/v3/blocks/replay/:block_id`) requires that token.
+ */
+const DEVNET_NODE_AUTH_TOKEN = '12345';
+/** How far back from the tip to look for a mined tx before falling back to inclusion. */
+const REPLAY_WALK_LIMIT = 30;
+/** Polls to retry a mined tx that the replay walk has not found yet. */
+const REPLAY_MISS_LIMIT = 3;
+
+export type ReplayedDevnetTx = {
+  txid: string;
+  result_hex?: string;
+  post_condition_aborted?: boolean;
+  vm_error?: string | null;
+};
+
+type ReplayedDevnetBlock = { parentBlockId: string | null; txs: ReplayedDevnetTx[] };
+
+/** Blocks never change once mined, so a replay is cached by block id. */
+const replayCache = new Map<string, ReplayedDevnetBlock>();
+const REPLAY_CACHE_LIMIT = 128;
+const replayMisses = new Map<string, number>();
+
+/** Map a replayed tx receipt onto the hook's status, the same way the Hiro API reports it. */
+export function devnetOutcomeFromReplay(tx: ReplayedDevnetTx): DevnetTxPoll {
+  if (tx.post_condition_aborted) {
+    return { state: 'abort', message: 'Transaction aborted by a post-condition.' };
   }
-  if (status.includes('pending') || status.includes('mempool')) return { state: 'pending' };
-  if (record.error || record.reason) {
-    const detail = record.reason ?? record.error;
-    return {
-      state: 'error',
-      message: typeof detail === 'string' ? detail : 'Devnet transaction failed.',
+  if (tx.result_hex) {
+    try {
+      const result = hexToCV(tx.result_hex);
+      if (result.type === ClarityType.ResponseErr) {
+        return { state: 'abort', message: cvToString(result) };
+      }
+    } catch {
+      // Unreadable result: fall through to the VM error, if any.
+    }
+  }
+  if (tx.vm_error) {
+    return { state: 'abort', message: tx.vm_error };
+  }
+  return { state: 'success' };
+}
+
+async function replayBlock(blockId: string): Promise<ReplayedDevnetBlock | null> {
+  const cached = replayCache.get(blockId);
+  if (cached) return cached;
+  try {
+    const response = await devnetRpc(`/v3/blocks/replay/${blockId}`, {
+      headers: { authorization: DEVNET_NODE_AUTH_TOKEN },
+    });
+    if (!response.ok) return null;
+    const body = await response.json();
+    const block: ReplayedDevnetBlock = {
+      parentBlockId: typeof body?.parent_block_id === 'string' ? body.parent_block_id : null,
+      txs: Array.isArray(body?.transactions) ? body.transactions : [],
     };
+    if (replayCache.size >= REPLAY_CACHE_LIMIT) {
+      const oldest = replayCache.keys().next().value;
+      if (oldest !== undefined) replayCache.delete(oldest);
+    }
+    replayCache.set(blockId, block);
+    return block;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchTipBlockId(): Promise<string | null> {
+  try {
+    const response = await devnetRpc('/v3/tenures/info');
+    if (!response.ok) return null;
+    const body = await response.json();
+    return typeof body?.tip_block_id === 'string' ? body.tip_block_id : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Find a mined tx's receipt by replaying blocks back from the tip.
+ * Returns `undefined` when the node cannot replay (endpoint off or wrong token).
+ */
+async function findReplayedTx(txid: string): Promise<ReplayedDevnetTx | null | undefined> {
+  let blockId = await fetchTipBlockId();
+  if (!blockId) return undefined;
+  for (let depth = 0; depth < REPLAY_WALK_LIMIT && blockId; depth += 1) {
+    const block = await replayBlock(blockId);
+    if (!block) return depth === 0 ? undefined : null;
+    const tx = block.txs.find(candidate => normalizeTxid(String(candidate.txid ?? '')) === txid);
+    if (tx) return tx;
+    blockId = block.parentBlockId;
   }
   return null;
 }
 
 async function fetchAccountNonce(address: string): Promise<bigint | null> {
   try {
-    const response = await fetch(`${devnetCoreBaseUrl()}/v2/accounts/${address}?proof=0`, {
-      cache: 'no-store',
-    });
+    const response = await devnetRpc(`/v2/accounts/${address}?proof=0`);
     if (!response.ok) return null;
     const body = await response.json();
     if (typeof body?.nonce === 'number' || typeof body?.nonce === 'string') {
@@ -201,30 +286,55 @@ async function fetchAccountNonce(address: string): Promise<bigint | null> {
   return null;
 }
 
-/** Poll until the devnet transaction is included. Stacks core keeps a mined tx on the unconfirmed route, so inclusion is the sender nonce moving past the tx nonce. */
-export async function readDevnetTxStatus(txid: string): Promise<DevnetTxPoll> {
-  const base = devnetCoreBaseUrl();
-  for (const path of [`/extended/v1/tx/${txid}`, `/v3/transaction/${txid}`]) {
-    try {
-      const response = await fetch(`${base}${path}`, { cache: 'no-store' });
-      if (!response.ok) continue;
-      const parsed = interpretTxBody(await response.json().catch(() => null));
-      if (parsed && parsed.state !== 'pending') return parsed;
-    } catch {
-      // Core is still coming up, or the proxy is not ready.
+/** Next nonce for a devnet sender: the account nonce, past any tx this page sent that is not mined yet. */
+export function nextNonceAfterPending(accountNonce: bigint, pendingNonces: bigint[]): bigint {
+  return pendingNonces.reduce(
+    (next, pending) => (pending >= next ? pending + 1n : next),
+    accountNonce,
+  );
+}
+
+async function nextDevnetNonce(address: string): Promise<bigint | null> {
+  const accountNonce = await fetchAccountNonce(address);
+  if (accountNonce == null) return null;
+  const pending = [...inflightNonces.values()]
+    .filter(entry => entry.sender === address)
+    .map(entry => entry.nonce)
+    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  return nextNonceAfterPending(accountNonce, pending);
+}
+
+/**
+ * Devnet tx status without stacks-api or a tx index: wait until the sender nonce shows the tx
+ * is mined, then replay recent blocks to read its result, so `(err ...)` shows as an abort.
+ */
+export async function readDevnetTxStatus(rawTxid: string): Promise<DevnetTxPoll> {
+  const txid = normalizeTxid(rawTxid);
+  const tracked = inflightNonces.get(txid);
+  if (tracked) {
+    const accountNonce = await fetchAccountNonce(tracked.sender);
+    if (accountNonce == null || !devnetTxIncluded(accountNonce, tracked.nonce)) {
+      return { state: 'pending' };
     }
   }
 
-  const tracked = inflightNonces.get(txid);
-  if (tracked) {
-    const nextNonce = await fetchAccountNonce(tracked.sender);
-    if (nextNonce != null) {
-      const outcome = devnetInclusionStatus(nextNonce, tracked.nonce);
-      if (outcome.state === 'success') inflightNonces.delete(txid);
-      return outcome;
-    }
+  const replayed = await findReplayedTx(txid);
+  if (replayed) {
+    inflightNonces.delete(txid);
+    replayMisses.delete(txid);
+    return devnetOutcomeFromReplay(replayed);
   }
-  return { state: 'pending' };
+  if (!tracked) return { state: 'pending' };
+
+  // Mined, but no receipt to read: the node cannot replay, or the walk has not reached it yet.
+  const misses = (replayMisses.get(txid) ?? 0) + 1;
+  if (replayed === null && misses < REPLAY_MISS_LIMIT) {
+    replayMisses.set(txid, misses);
+    return { state: 'pending' };
+  }
+  inflightNonces.delete(txid);
+  replayMisses.delete(txid);
+  return { state: 'success' };
 }
 
 export async function callDevnetContract({
@@ -252,6 +362,8 @@ export async function callDevnetContract({
   }
 
   const network = getDevnetCoreNetwork();
+  // Set the nonce here: left to the library, it first asks a Hiro API route devnet does not run.
+  const nonce = await nextDevnetNonce(burner.address);
   const transaction = await makeContractCall({
     contractAddress: contract.slice(0, dot),
     contractName: contract.slice(dot + 1),
@@ -263,6 +375,10 @@ export async function callDevnetContract({
     senderKey: burner.privateKey,
     network,
     validateWithAbi: false,
+    // Devnet STX is free. A fixed fee skips the node's fee estimator, which can be
+    // unavailable on a young chain or slow under load and would fail the call.
+    fee: DEVNET_CONTRACT_CALL_FEE,
+    ...(nonce != null ? { nonce } : {}),
   });
 
   const result: any = await broadcastTransaction({ transaction, network });

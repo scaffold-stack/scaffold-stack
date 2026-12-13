@@ -19,11 +19,11 @@ fi
 echo "==> binary: $BIN"
 "$BIN" --version
 
-echo "==> clarinet pin check (expect 3.23+)"
+echo "==> clarinet pin check (expect 4.3+)"
 clarinet --version
 clarinet_ver="$(clarinet --version | head -n1)"
-if ! [[ "$clarinet_ver" =~ clarinet[[:space:]]+3\.(2[3-9]|[3-9][0-9]|[0-9]{3,}) ]]; then
-  echo "error: Clarinet 3.23+ required for CI (Clarity 6 devnet; got: $clarinet_ver)" >&2
+if ! [[ "$clarinet_ver" =~ clarinet[[:space:]]+(4\.([3-9]|[1-9][0-9]+)|([5-9]|[1-9][0-9]+)\.[0-9]+) ]]; then
+  echo "error: Clarinet 4.3+ required for CI (epoch 4.1 / Clarity 7; got: $clarinet_ver)" >&2
   exit 1
 fi
 
@@ -64,12 +64,12 @@ test -f .cursor/skills/scaffold-stacks/SKILL.md
 test -f .cursor/skills/scaffold-stacks/frontend.md
 test -f .cursor/skills/scaffold-stacks/clarity-language.md
 test -f .cursor/skills/scaffold-stacks/sip-standards.md
-grep -q 'clarity_version = 6' contracts/Clarinet.toml || {
-  echo "error: new projects should default to clarity_version = 6" >&2
+grep -q 'clarity_version = 7' contracts/Clarinet.toml || {
+  echo "error: new projects should default to clarity_version = 7" >&2
   exit 1
 }
-grep -q 'epoch = "4.0"' contracts/Clarinet.toml || {
-  echo "error: Clarity 6 projects should pin epoch = \"4.0\"" >&2
+grep -q 'epoch = "4.1"' contracts/Clarinet.toml || {
+  echo "error: Clarity 7 projects should pin epoch = \"4.1\"" >&2
   exit 1
 }
 
@@ -105,11 +105,31 @@ test -f contracts/contracts/hello-token.clar
 "$BIN" generate
 grep -q 'hello-token' frontend/src/generated/contracts.ts
 
-echo "==> backward compat: add Clarity 5 contract"
+echo "==> backward compat: add Clarity 5 and 6 contracts"
 "$BIN" add legacy-counter --template blank --clarity-version 5
 grep -q 'clarity_version = 5' contracts/Clarinet.toml
 grep -q 'epoch = "3.4"' contracts/Clarinet.toml
+"$BIN" add legacy-six --template blank --clarity-version 6
+grep -q 'clarity_version = 6' contracts/Clarinet.toml
+grep -q 'epoch = "4.0"' contracts/Clarinet.toml
 "$BIN" check
+
+echo "==> testnet deploy refuses pre-Clarity-7 contracts (no broadcast)"
+# Public BIP39 test vector: the epoch check stops the deploy before anything is signed.
+cp contracts/settings/Testnet.toml "$WORKDIR/Testnet.toml.bak"
+sed -i.tmp 's|^mnemonic = .*|mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"|' contracts/settings/Testnet.toml
+rm -f contracts/settings/Testnet.toml.tmp
+if "$BIN" deploy --network testnet --contract legacy-six --dry-run --yes >"$WORKDIR/legacy-deploy.out" 2>&1; then
+  echo "error: testnet deploy of a Clarity 6 contract should be refused" >&2
+  exit 1
+fi
+grep -q "can only be deployed as Clarity 7" "$WORKDIR/legacy-deploy.out" || {
+  echo "error: expected the Clarity 7 epoch message, got:" >&2
+  cat "$WORKDIR/legacy-deploy.out" >&2
+  exit 1
+}
+mv "$WORKDIR/Testnet.toml.bak" contracts/settings/Testnet.toml
+echo "  ok rejected: Clarity 6 deploy to testnet (epoch 4.1)"
 
 echo "==> stacksdapp test"
 "$BIN" test

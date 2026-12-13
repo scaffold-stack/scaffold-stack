@@ -55,7 +55,8 @@ Details: [project-layout.md](project-layout.md)
 | Type-check | `stacksdapp check` |
 | Regenerate TS | `stacksdapp generate [--watch]` |
 | Test | `stacksdapp test` |
-| Local full stack | `stacksdapp dev [--auto-deploy]` (Docker) |
+| Local devnet (chain) | `stacksdapp dev` (Docker; leave running) |
+| Frontend on devnet | `stacksdapp dev --network devnet` |
 | Frontend only | `stacksdapp dev --network testnet\|mainnet` |
 | Deploy | `stacksdapp deploy --network devnet\|testnet\|mainnet [--contract X] [--yes] [--dry-run]` |
 | Reset generated/devnet | `stacksdapp clean [--force]` |
@@ -84,11 +85,12 @@ After **any** `.clar` or `Clarinet.toml` change: `check` → `generate` → `tes
 
 | Version | Epoch | Notes |
 |---------|-------|-------|
-| **6** (default) | `4.0` | New projects; Clarinet **3.23+** for devnet |
-| **5** | `3.4` | Legacy; set **both** version and epoch |
-| **4** | `3.0` | Older contracts |
+| **7** (default) | `4.1` | New projects. Since Stacks 4.1 the only version testnet/mainnet accept for new contracts. Clarinet **4.3+** |
+| **6** | `4.0` | Simnet tests only; deploy refuses it on an epoch 4.1 node |
+| **5** | `3.4` | Simnet tests only; set **both** version and epoch |
+| **4** | `3.0` | Simnet tests only |
 
-`stacksdapp add --clarity-version 5` sets epoch automatically. Manual downgrades must update both fields in `Clarinet.toml`.
+`stacksdapp add --clarity-version 6` sets epoch automatically. To deploy an older contract, set `clarity_version = 7` and `epoch = "4.1"`, then `check` and `test` (Clarity 7 type-checks more strictly).
 
 Details: [clarity-versions.md](clarity-versions.md)
 
@@ -120,11 +122,12 @@ Details: [clarity-versions.md](clarity-versions.md)
 ## Devnet (local Docker)
 
 ```bash
-stacksdapp dev                  # devnet + frontend + watcher
-stacksdapp dev --auto-deploy    # deploy once chain is ready (recommended)
+stacksdapp dev                              # terminal 1: Clarinet devnet (leave running)
+stacksdapp deploy --network devnet --yes    # terminal 2: waits for epoch 4.1 (burn 170), then deploys
+stacksdapp dev --network devnet             # terminal 3: Next.js against the local chain
 ```
 
-**Caveats:** Docker required. Long idle devnet sessions can stall around Stacks block ~71 (PoX). Prefer `--auto-deploy` or deploy soon after boot. For reliable deploy verification use testnet.
+**Caveats:** Docker and Clarinet 4.3+ required. Clarity 7 contracts wait for epoch 4.1 (burn 170 on Clarinet's default schedule) before they broadcast. For reliable deploy verification use testnet.
 
 If stuck booting: `stacksdapp clean --force`, stop leftover devnet containers, retry.
 
@@ -132,8 +135,8 @@ Details: [workflows.md](workflows.md) · [troubleshooting.md](troubleshooting.md
 
 ## Deploy behavior
 
-- **Testnet/mainnet:** Direct broadcast via `@stacks/transactions`; auto-versioning on redeploy (`counter` → `counter-v2`) unless `--no-auto-version`
-- **Devnet:** Epoch burn gating for C5/C6; waits for core node `:20443`. Redeploy auto-versions a name already on chain (`counter` → `counter-v2`), including after a toolchain restart, unless `--no-auto-version`
+- **Testnet/mainnet:** Direct broadcast via `@stacks/transactions` (Clarity 7 as an unversioned publish); refuses contracts below Clarity 7 on an epoch 4.1 node; auto-versioning on redeploy (`counter` → `counter-v2`) unless `--no-auto-version`
+- **Devnet:** Waits for each contract's epoch burn height (C7: epoch 4.1); waits for core node `:20443`. Redeploy auto-versions a name already on chain (`counter` → `counter-v2`), including after a toolchain restart, unless `--no-auto-version`
 - **`--dry-run`:** Plan + fee estimate only
 - **`--wait-confirm`:** Poll until on-chain (testnet/mainnet; slower)
 
@@ -218,7 +221,7 @@ stacksdapp dev --network mainnet
 - [sip-standards.md](sip-standards.md) — SIP-010/009 specs + scaffold templates
 - [cli-reference.md](cli-reference.md) — all commands, flags, config files
 - [workflows.md](workflows.md) — new, adopt, upgrade, CI patterns
-- [clarity-versions.md](clarity-versions.md) — C4/C5/C6 migration
+- [clarity-versions.md](clarity-versions.md) — Clarity 7 / Stacks 4.1, C4–C6 migration
 - [troubleshooting.md](troubleshooting.md) — doctor, Docker, deploy errors
 - [project-layout.md](project-layout.md) — directories and env vars
 

@@ -7,11 +7,11 @@
     "test:report": "vitest run -- --coverage --costs"
   },
   "devDependencies": {
-    "@stacks/clarinet-sdk": "3.23.1",
-    "@stacks/transactions": "7.6.0",
+    "@stacks/clarinet-sdk": "4.3.0",
+    "@stacks/transactions": "7.8.0",
     "@types/node": "^24",
     "typescript": "^5",
     "vitest": "^4.1.8",
-    "vitest-environment-clarinet": "^3.0.0"
+    "vitest-environment-clarinet": "^4.0.0"
   }
 }

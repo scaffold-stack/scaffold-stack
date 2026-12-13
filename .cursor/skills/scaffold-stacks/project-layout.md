@@ -45,8 +45,8 @@ Each contract entry includes:
 ```toml
 [contracts.counter]
 path = "contracts/counter.clar"
-clarity_version = 6
-epoch = "4.0"
+clarity_version = 7
+epoch = "4.1"
 ```
 
 Project-level `clarity_version` in `[project]` may also appear; per-contract settings take precedence for deploy.

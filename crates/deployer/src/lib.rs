@@ -6,7 +6,7 @@ use bitcoin::Network as BitcoinNetwork;
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Stdio;
 use std::str::FromStr;
 use tempfile::NamedTempFile;
@@ -16,6 +16,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 pub mod devnet_recovery;
+pub mod epochs;
 mod ui;
 use devnet_recovery::{
     ensure_devnet_chain_mining, fetch_local_core_info_optional,
@@ -56,6 +57,46 @@ pub fn clarinet_version_at_least(major: u32, minor: u32, patch: u32) -> bool {
     match installed_clarinet_version() {
         Some((m, mi, p)) => (m, mi, p) >= (major, minor, patch),
         None => false,
+    }
+}
+
+/// Oldest Clarinet that deploys to epoch 4.1 (Stacks 4.1): unversioned Clarity 7 publishes,
+/// the node's epoch read for testnet, and a devnet on stacks-node 4.1.0.
+pub const MIN_CLARINET: (u32, u32, u32) = (4, 3, 0);
+
+pub fn min_clarinet_label() -> String {
+    let (major, minor, patch) = MIN_CLARINET;
+    format!("{major}.{minor}.{patch}")
+}
+
+/// Explains what is wrong when the installed Clarinet is missing or older than [`MIN_CLARINET`].
+pub fn clarinet_requirement_problem() -> Option<String> {
+    clarinet_requirement_problem_for(installed_clarinet_version())
+}
+
+fn clarinet_requirement_problem_for(installed: Option<(u32, u32, u32)>) -> Option<String> {
+    let min = min_clarinet_label();
+    match installed {
+        None => Some(format!(
+            "clarinet {min}+ is required. Install: brew install clarinet, or download a release from https://github.com/stx-labs/clarinet/releases"
+        )),
+        Some(version) if version < MIN_CLARINET => {
+            let (major, minor, patch) = version;
+            Some(format!(
+                "Clarinet {major}.{minor}.{patch} is too old. Stacks 4.1 accepts new contracts only as Clarity 7, \
+                 and stacksdapp needs Clarinet {min}+ to build and deploy them. \
+                 Upgrade: brew upgrade clarinet, or download a release from https://github.com/stx-labs/clarinet/releases"
+            ))
+        }
+        Some(_) => None,
+    }
+}
+
+/// [`clarinet_requirement_problem`] as an error.
+pub fn require_clarinet() -> Result<()> {
+    match clarinet_requirement_problem() {
+        Some(problem) => Err(anyhow!(problem)),
+        None => Ok(()),
     }
 }
 
@@ -388,6 +429,14 @@ async fn deploy_via_clarinet(
             step.fail();
             return Err(e);
         }
+    }
+    // Stacks 4.1: a node in epoch 4.1+ rejects any new contract that is not Clarity 7.
+    if let Err(e) =
+        epochs::ensure_contracts_match_node_epoch(network, stacks_node, contracts_dir, contract)
+            .await
+    {
+        step.fail();
+        return Err(e);
     }
     step.finish();
 
@@ -803,7 +852,7 @@ async fn run_clarinet_quiet(args: &[&str]) -> Result<()> {
         .await
         .map_err(|_| {
             anyhow!(
-                "clarinet is required. Install: brew install clarinet OR cargo install clarinet"
+                "clarinet is required. Install: brew install clarinet, or download a release from https://github.com/stx-labs/clarinet/releases"
             )
         })?;
     if !output.status.success() {
@@ -967,9 +1016,19 @@ async fn run_apply_devnet(
         ));
     }
 
+    // Ask the running node for its schedule, so a Devnet.toml that moves epoch_* heights is honoured.
+    let schedule = epochs::fetch_epoch_schedule(&network_config(network)?.stacks_node)
+        .await
+        .ok();
     let required_burn = transactions
         .iter()
-        .map(|item| min_burn_height_for_publish(item.epoch.as_deref(), item.tx.clarity_version))
+        .map(|item| {
+            epochs::min_burn_height_for_publish(
+                item.epoch.as_deref(),
+                item.tx.clarity_version,
+                schedule.as_ref(),
+            )
+        })
         .max()
         .unwrap_or(0);
     if required_burn > 0 {
@@ -978,41 +1037,20 @@ async fn run_apply_devnet(
 
     ensure_devnet_chain_mining("broadcast").await?;
 
-    // Pre-Clarinet 3.23: stacks-node 3.4 rejects @stacks/transactions v7 C6 wire encoding.
-    let needs_clarinet_apply_for_c6 = transactions
-        .iter()
-        .any(|item| item.tx.clarity_version.unwrap_or(0) >= 6)
-        && !clarinet_version_at_least(3, 23, 0);
-
-    if needs_clarinet_apply_for_c6 {
-        ui.step_ok("Preparing Clarinet devnet broadcast (Clarity 6)");
-        let plan_path = write_contracts_only_plan_file(network).await?;
-        return run_clarinet_deployments_apply(
-            ui,
-            network,
-            contracts,
-            single_contract,
-            Some(plan_path.as_path()),
-        )
-        .await;
-    }
-
-    // Clarinet apply coordinates devnet mining with the bitcoin controller; prefer it on 3.23+.
-    if clarinet_version_at_least(3, 23, 0) {
-        ui.step_ok("Preparing Clarinet devnet broadcast");
-        match run_clarinet_deployments_apply(ui, network, contracts, single_contract, None).await {
-            Ok(stdout) => return Ok(stdout),
-            Err(clarinet_err) => {
-                let message = format!("{clarinet_err:#}");
-                // A taken name is a versioning problem, not a transport failure.
-                // Direct broadcast would see the contract and skip it.
-                if message.contains("ContractAlreadyExists") {
-                    return Err(clarinet_err);
-                }
-                stacksdapp_shell::println_human_safe(format!(
-                    "[deploy] Clarinet devnet apply failed ({message}); trying direct broadcast..."
-                ));
+    // Clarinet apply coordinates devnet mining with the bitcoin controller, so try it first.
+    ui.step_ok("Preparing Clarinet devnet broadcast");
+    match run_clarinet_deployments_apply(ui, network, contracts, single_contract, None).await {
+        Ok(stdout) => return Ok(stdout),
+        Err(clarinet_err) => {
+            let message = format!("{clarinet_err:#}");
+            // A taken name is a versioning problem, not a transport failure.
+            // Direct broadcast would see the contract and skip it.
+            if message.contains("ContractAlreadyExists") {
+                return Err(clarinet_err);
             }
+            stacksdapp_shell::println_human_safe(format!(
+                "[deploy] Clarinet devnet apply failed ({message}); trying direct broadcast..."
+            ));
         }
     }
 
@@ -1203,54 +1241,6 @@ async fn run_clarinet_deployments_apply(
     }
 
     Ok(captured_stdout)
-}
-
-async fn write_contracts_only_plan_file(network: &str) -> Result<PathBuf> {
-    let plan_path = format!("contracts/deployments/default.{network}-plan.yaml");
-    let raw = fs::read_to_string(&plan_path)
-        .await
-        .map_err(|e| anyhow!("Failed to read deployment plan at {plan_path}: {e}"))?;
-    let mut yaml: serde_yaml::Value = serde_yaml::from_str(&raw)
-        .map_err(|e| anyhow!("Failed to parse deployment plan YAML at {plan_path}: {e}"))?;
-    filter_plan_contract_publishes_only(&mut yaml);
-    let rendered = serde_yaml::to_string(&yaml)?;
-    let mut file = NamedTempFile::new()?;
-    use std::io::Write;
-    file.write_all(rendered.as_bytes())?;
-    let (_, path) = file
-        .keep()
-        .map_err(|e| anyhow!("Failed to persist filtered plan: {e:?}"))?;
-    Ok(path)
-}
-
-fn filter_plan_contract_publishes_only(yaml: &mut serde_yaml::Value) {
-    let Some(batches) = yaml
-        .get_mut("plan")
-        .and_then(|plan| plan.get_mut("batches"))
-        .and_then(|batches| batches.as_sequence_mut())
-    else {
-        return;
-    };
-
-    for batch in batches.iter_mut() {
-        let Some(transactions) = batch
-            .get_mut("transactions")
-            .and_then(|t| t.as_sequence_mut())
-        else {
-            continue;
-        };
-        transactions.retain(|tx| {
-            tx.get("transaction-type").and_then(|v| v.as_str()) == Some("contract-publish")
-        });
-    }
-
-    batches.retain(|batch| {
-        batch
-            .get("transactions")
-            .and_then(|t| t.as_sequence())
-            .map(|txs| !txs.is_empty())
-            .unwrap_or(false)
-    });
 }
 
 fn plan_uses_direct_broadcast(plan: &DeploymentPlanFile) -> bool {
@@ -1540,50 +1530,6 @@ fn flatten_contract_publishes(plan: &DeploymentPlanFile) -> Vec<PlannedPublish> 
         .collect()
 }
 
-/// Clarinet's default Devnet epoch activation burn heights (Stacks.toml).
-fn clarinet_default_epoch_start(epoch: &str) -> Option<u64> {
-    match epoch.trim() {
-        "2.0" | "2.05" => Some(100),
-        "2.1" => Some(101),
-        "2.2" => Some(102),
-        "2.3" => Some(103),
-        "2.4" => Some(104),
-        "2.5" => Some(108),
-        "3.0" => Some(142),
-        "3.1" => Some(144),
-        "3.2" => Some(146),
-        "3.3" => Some(148),
-        "3.4" => Some(150),
-        // Clarinet 3.23+ devnet snapshot activates epoch 4.0 at burn 163 (was 152 on 3.21).
-        "4.0" => Some(epoch_40_burn_height()),
-        _ => None,
-    }
-}
-
-/// Burn height for epoch 4.0 on Clarinet devnet (163 since Clarinet 3.23.0, 152 on older).
-fn epoch_40_burn_height() -> u64 {
-    if clarinet_version_at_least(3, 23, 0) {
-        163
-    } else {
-        152
-    }
-}
-
-fn min_burn_height_for_publish(epoch: Option<&str>, clarity_version: Option<u8>) -> u64 {
-    if let Some(epoch) = epoch {
-        if let Some(height) = clarinet_default_epoch_start(epoch) {
-            return height;
-        }
-    }
-    match clarity_version {
-        Some(v) if v >= 6 => epoch_40_burn_height(),
-        // Clarity 5 activates with epoch 3.4.
-        Some(v) if v >= 5 => 150,
-        Some(v) if v >= 4 => 142,
-        _ => 0,
-    }
-}
-
 async fn wait_for_burn_height(min_burn: u64) -> Result<()> {
     let mut last_log = std::time::Instant::now() - std::time::Duration::from_secs(30);
     let mut core_failures = 0u32;
@@ -1611,8 +1557,7 @@ async fn wait_for_burn_height(min_burn: u64) -> Result<()> {
                 if core_failures >= 5 {
                     return Err(anyhow!(
                         "Local stacks-node stopped responding while waiting for burn height ≥ {min_burn}.\n\
-                         Devnet often stalls or restarts near epoch 4.0 activation (~burn 161→163).\n\
-                         Run `stacksdapp clean --force`, restart `stacksdapp dev` (Clarinet 3.23+ uses the epoch 4.0 snapshot), wait until burn ≥ {min_burn}, then deploy again."
+                         Run `stacksdapp clean --force`, restart `stacksdapp dev`, wait until burn ≥ {min_burn}, then deploy again."
                     ));
                 }
                 if last_log.elapsed() >= std::time::Duration::from_secs(8) {
@@ -1627,10 +1572,10 @@ async fn wait_for_burn_height(min_burn: u64) -> Result<()> {
     }
     Err(anyhow!(
         "Timed out waiting for burn height ≥ {min_burn}.\n\
-         Clarity 5 (epoch 3.4 / burn ≥ 150) and Clarity 6 (epoch 4.0 / burn ≥ {}) contracts cannot mine before that height on Clarinet Devnet.\n\
+         A contract cannot be mined before its epoch is active on Clarinet Devnet \
+         (Clarity 7 needs epoch 4.1, burn ≥ 170 on Clarinet's default schedule).\n\
          Keep `stacksdapp dev` running and retry deploy once burn height catches up.\n\
-         If burn height stalls, run `stacksdapp clean --force` and restart devnet (Clarinet 3.23+ pulls a new epoch 4.0 snapshot).",
-        epoch_40_burn_height()
+         If burn height stalls, run `stacksdapp clean --force` and restart devnet."
     ))
 }
 
@@ -1655,7 +1600,7 @@ fn write_broadcast_script() -> Result<std::path::PathBuf> {
     Ok(path)
 }
 
-/// Node bridge for direct publishes (devnet + testnet/mainnet Clarity 5/6).
+/// Node bridge for direct publishes (devnet + testnet/mainnet Clarity 5+).
 /// Payload (including senderKey) is read from stdin — never from argv — so keys do not appear in `ps`.
 const BROADCAST_SCRIPT: &str = r#"
 import fs from 'fs';
@@ -1702,7 +1647,12 @@ const transaction = await makeContractDeploy({
   network: input.network,
   anchorMode: AnchorMode.OnChainOnly,
   postConditionMode: PostConditionMode.Deny,
-  ...(typeof input.clarityVersion === 'number' ? { clarityVersion: input.clarityVersion } : {}),
+  // Epoch 4.1 (Stacks 4.1) rejects any publish that names a Clarity version, so Clarity 7
+  // goes out unversioned and the node applies its epoch default. Older versions stay
+  // versioned; they only deploy to a chain that has not reached epoch 4.1.
+  ...(typeof input.clarityVersion === 'number' && input.clarityVersion < 7
+    ? { clarityVersion: input.clarityVersion }
+    : {}),
 });
 
 const response = await broadcastTransaction({
@@ -2545,11 +2495,8 @@ async fn wait_for_devnet_contracts(deployer: &str, contract_names: &[String]) ->
                 end.burn_block_height, end.stacks_tip_height
             )
         }
-        _ => format!(
-            "Local devnet tip did move during the wait, so the publish appears to be stuck independently of tip progression.\n\
-              Common cause: Clarity 5/6 contracts were broadcast before their epoch burn height (150 for C5, {} for C6) — they sit unmined. Re-run deploy after stacksdapp waits for the required epoch.",
-            epoch_40_burn_height()
-        ),
+        _ => "Local devnet tip did move during the wait, so the publish appears to be stuck independently of tip progression.\n\
+              Common cause: a contract was broadcast before its epoch was active (Clarity 7 needs epoch 4.1, burn 170 by default) — it sits unmined. Re-run deploy after stacksdapp waits for the required epoch.".to_string(),
     };
 
     Err(anyhow!(
@@ -2601,9 +2548,15 @@ async fn wait_for_remote_contracts(
         }
 
         if pending.is_empty() {
-            let tip = fetch_local_core_info_optional()
-                .await
-                .map(|info| info.stacks_tip_height);
+            // Ask the network that was deployed to, not a local devnet that may also be running.
+            let tip = match client.get(format!("{node}/v2/info")).send().await {
+                Ok(response) if response.status().is_success() => response
+                    .json::<serde_json::Value>()
+                    .await
+                    .ok()
+                    .and_then(|info| info.get("stacks_tip_height").and_then(|v| v.as_u64())),
+                _ => None,
+            };
             return Ok(tip);
         }
 
@@ -2922,29 +2875,20 @@ mod tests {
     }
 
     #[test]
-    fn min_burn_height_gates_clarity5_and_epoch_34() {
-        assert_eq!(
-            super::min_burn_height_for_publish(Some("3.4"), Some(5)),
-            150
-        );
-        assert_eq!(super::min_burn_height_for_publish(None, Some(5)), 150);
-        assert_eq!(
-            super::min_burn_height_for_publish(Some("3.0"), Some(3)),
-            142
-        );
-        assert_eq!(super::min_burn_height_for_publish(None, Some(2)), 0);
+    fn clarinet_requirement_is_4_3() {
+        assert!(super::clarinet_requirement_problem_for(Some((4, 3, 0))).is_none());
+        assert!(super::clarinet_requirement_problem_for(Some((5, 0, 0))).is_none());
+        let old = super::clarinet_requirement_problem_for(Some((4, 2, 0))).unwrap();
+        assert!(old.contains("Clarinet 4.2.0 is too old"));
+        assert!(old.contains("4.3.0+"));
+        assert!(super::clarinet_requirement_problem_for(Some((3, 23, 1))).is_some());
+        assert!(super::clarinet_requirement_problem_for(None).is_some());
     }
 
     #[test]
-    fn min_burn_height_gates_clarity6_and_epoch_40() {
-        let c6_height = super::epoch_40_burn_height();
-        assert_eq!(
-            super::min_burn_height_for_publish(Some("4.0"), Some(6)),
-            c6_height
-        );
-        assert_eq!(super::min_burn_height_for_publish(None, Some(6)), c6_height);
-        // C5 must not inherit C6's burn height when epoch is unspecified.
-        assert_eq!(super::min_burn_height_for_publish(None, Some(5)), 150);
+    fn broadcast_script_sends_clarity_7_unversioned() {
+        // Epoch 4.1 rejects VersionedSmartContract; only pre-7 versions may name a version.
+        assert!(super::BROADCAST_SCRIPT.contains("input.clarityVersion < 7"));
     }
 
     #[test]
