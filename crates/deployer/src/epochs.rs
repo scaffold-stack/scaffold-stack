@@ -5,7 +5,7 @@
 
 use anyhow::{anyhow, Result};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// First epoch that accepts only Clarity 7 for new contracts.
 pub const CLARITY_7_EPOCH: &str = "4.1";
@@ -268,6 +268,78 @@ pub async fn ensure_contracts_match_node_epoch(
     Ok(Some(schedule))
 }
 
+/// First `@stacks/transactions` with Clarity 7 support: earlier 7.x versions publish a
+/// contract with no version set as Clarity 4, which epoch 4.1 rejects.
+pub const MIN_STACKS_TRANSACTIONS: (u64, u64, u64) = (7, 8, 0);
+
+/// Where the deploy script finds `@stacks/transactions`: it resolves from `contracts/`
+/// first, then `frontend/`, each walking up through parent `node_modules` like Node does.
+pub fn resolve_stacks_transactions(contracts_dir: &Path) -> Option<(PathBuf, String)> {
+    let frontend = contracts_dir.join("..").join("frontend");
+    for root in [contracts_dir.to_path_buf(), frontend] {
+        let Ok(root) = root.canonicalize() else {
+            continue;
+        };
+        for dir in root.ancestors() {
+            let manifest = dir.join("node_modules/@stacks/transactions/package.json");
+            if let Ok(raw) = std::fs::read_to_string(&manifest) {
+                let version = serde_json::from_str::<serde_json::Value>(&raw)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("version")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_default();
+                return Some((manifest, version));
+            }
+        }
+    }
+    None
+}
+
+fn parse_version(version: &str) -> Option<(u64, u64, u64)> {
+    let core = version.trim().split(['-', '+']).next()?;
+    let mut parts = core.split('.').map(|p| p.parse::<u64>().ok());
+    Some((parts.next()??, parts.next()??, parts.next()??))
+}
+
+/// Refuse a Clarity 7 deploy before signing when the project's `@stacks/transactions`
+/// would publish it with the wrong version. Projects created before stacksdapp 0.2.6
+/// keep 7.6 until `stacksdapp upgrade` raises it.
+pub fn ensure_stacks_transactions_supports_clarity_7(
+    contracts_dir: &Path,
+    only: Option<&str>,
+) -> Result<()> {
+    let raw = std::fs::read_to_string(contracts_dir.join("Clarinet.toml"))?;
+    let deploys_clarity_7 = manifest_clarity_versions(&raw)?
+        .iter()
+        .filter(|(name, _)| only.is_none_or(|selected| selected == name))
+        .any(|(_, version)| *version >= CLARITY_7);
+    if !deploys_clarity_7 {
+        return Ok(());
+    }
+    // Not installed at all: the deploy script reports that itself.
+    let Some((manifest, version)) = resolve_stacks_transactions(contracts_dir) else {
+        return Ok(());
+    };
+    let (major, minor, patch) = MIN_STACKS_TRANSACTIONS;
+    match parse_version(&version) {
+        Some(found) if found >= MIN_STACKS_TRANSACTIONS => Ok(()),
+        _ => {
+            let location = manifest
+                .parent()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            Err(anyhow!(
+                "@stacks/transactions {version} is installed at {location}.\n\
+                 Deploying Clarity 7 needs {major}.{minor}.{patch} or newer: older versions publish the contract as Clarity 4, which Stacks 4.1 rejects.\n\
+                 Run `stacksdapp upgrade` to raise the project's Stacks packages, then deploy again."
+            ))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -291,6 +363,94 @@ mod tests {
         assert_eq!(epoch_name_from_id("Epoch30").as_deref(), Some("3.0"));
         assert_eq!(epoch_name_from_id("Epoch10").as_deref(), Some("1.0"));
         assert_eq!(epoch_name_from_id("Nope"), None);
+    }
+
+    /// A project dir with `contracts/Clarinet.toml` and optional installed `@stacks/transactions`.
+    fn tx_lib_project(
+        tag: &str,
+        clarity: u8,
+        contracts_lib: Option<&str>,
+        frontend_lib: Option<&str>,
+    ) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("epochs-txlib-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let contracts = root.join("contracts");
+        std::fs::create_dir_all(&contracts).unwrap();
+        std::fs::create_dir_all(root.join("frontend")).unwrap();
+        let epoch = if clarity >= 7 { "4.1" } else { "4.0" };
+        std::fs::write(
+            contracts.join("Clarinet.toml"),
+            format!("[contracts.counter]\npath = \"contracts/counter.clar\"\nclarity_version = {clarity}\nepoch = \"{epoch}\"\n"),
+        )
+        .unwrap();
+        for (dir, version) in [("contracts", contracts_lib), ("frontend", frontend_lib)] {
+            if let Some(version) = version {
+                let lib = root.join(dir).join("node_modules/@stacks/transactions");
+                std::fs::create_dir_all(&lib).unwrap();
+                std::fs::write(
+                    lib.join("package.json"),
+                    format!("{{\"name\":\"@stacks/transactions\",\"version\":\"{version}\"}}"),
+                )
+                .unwrap();
+            }
+        }
+        root
+    }
+
+    #[test]
+    fn clarity_7_deploy_refuses_stacks_transactions_older_than_7_8() {
+        let root = tx_lib_project("old", 7, Some("7.6.0"), None);
+        let err = ensure_stacks_transactions_supports_clarity_7(&root.join("contracts"), None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("@stacks/transactions 7.6.0"), "{err}");
+        assert!(err.contains("stacksdapp upgrade"), "{err}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn clarity_7_deploy_accepts_7_8_and_newer() {
+        for (tag, version) in [("78", "7.8.0"), ("79", "7.9.1"), ("8", "8.0.0-beta.1")] {
+            let root = tx_lib_project(tag, 7, Some(version), None);
+            assert!(
+                ensure_stacks_transactions_supports_clarity_7(&root.join("contracts"), None)
+                    .is_ok(),
+                "{version}"
+            );
+            std::fs::remove_dir_all(&root).ok();
+        }
+    }
+
+    #[test]
+    fn version_check_uses_the_copy_the_deploy_script_loads() {
+        // contracts/ wins over frontend/, as in the broadcast script.
+        let root = tx_lib_project("order", 7, Some("7.6.0"), Some("7.8.0"));
+        assert!(
+            ensure_stacks_transactions_supports_clarity_7(&root.join("contracts"), None).is_err()
+        );
+        std::fs::remove_dir_all(&root).ok();
+        // With nothing in contracts/, the frontend copy is used.
+        let root = tx_lib_project("fallback", 7, None, Some("7.6.0"));
+        let err = ensure_stacks_transactions_supports_clarity_7(&root.join("contracts"), None)
+            .unwrap_err();
+        assert!(err.to_string().contains("frontend"), "{err}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn version_check_skips_when_not_needed_or_not_installed() {
+        // Not installed: the broadcast script reports the missing package itself.
+        let root = tx_lib_project("missing", 7, None, None);
+        assert!(
+            ensure_stacks_transactions_supports_clarity_7(&root.join("contracts"), None).is_ok()
+        );
+        std::fs::remove_dir_all(&root).ok();
+        // No Clarity 7 contract to deploy: older versions still send a versioned publish.
+        let root = tx_lib_project("c6", 6, Some("7.6.0"), None);
+        assert!(
+            ensure_stacks_transactions_supports_clarity_7(&root.join("contracts"), None).is_ok()
+        );
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[tokio::test]

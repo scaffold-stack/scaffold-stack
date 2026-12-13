@@ -6,6 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [0.2.7] — 2026-12-13
+
+`stacksdapp` and `stacksdapp-scaffold` are **0.2.7**, and `stacksdapp-deployer` is **0.2.5**. `stacksdapp-process-supervisor` stays at 0.2.3, codegen at 0.2.2, and parser, shell, and watcher at 0.2.0.
+
+### Fixed
+
+- A project created with 0.2.5 or earlier could not use Clarity 7 after `stacksdapp upgrade`. Upgrade reinstalled the project's own package versions, so `generate` and `test` failed with `epoch field invalid` (`@stacks/clarinet-sdk` 3.x), and a testnet or mainnet deploy was rejected because `@stacks/transactions` 7.6 publishes a contract with no version set as Clarity 4. `upgrade` now raises Stacks packages older than the template with `npm install`: `@stacks/clarinet-sdk` 4.3.0, `@stacks/transactions` 7.8.0, and `vitest-environment-clarinet` ^4 in `contracts/`, and `@stacks/clarinet-sdk` 4.3.0, `@stacks/transactions` ^7.8.0, `@stacks/common`, `@scure/bip32`, and `@scure/bip39` in `frontend/`. Newer versions and specs it cannot compare (tags, URLs, `workspace:`) are left alone, and each package stays in the section the project lists it in.
+- `deploy` stops before signing when it would load an `@stacks/transactions` older than 7.8 for a Clarity 7 contract, and says to run `stacksdapp upgrade`.
+
+### Upgrading from 0.2.5 or earlier
+
+1. `cargo install stacksdapp` and Clarinet 4.3 or newer.
+2. `stacksdapp upgrade`.
+3. Set `clarity_version = 7` and `epoch = "4.1"` for each contract in `contracts/Clarinet.toml`, then `stacksdapp check && stacksdapp generate && stacksdapp test`.
+
+`upgrade` does not replace `frontend/src/lib/devnet.ts`. Copy it from a new project to get the 0.2.6 devnet error reporting.
+
+---
+
 ## [0.2.6] — 2026-12-13
 
 Stacks 4.1 (SIP-046) activated on testnet at burn block 45,300 and on mainnet at Bitcoin block 979,500. A node in epoch 4.1 accepts a new contract only as Clarity 7, sent without a version.
@@ -15,7 +34,7 @@ Stacks 4.1 (SIP-046) activated on testnet at burn block 45,300 and on mainnet at
 ### Upgrading
 
 - Run `cargo install stacksdapp` and install Clarinet 4.3 or newer: `brew install clarinet` on Apple Silicon and Linux, or a release binary from https://github.com/stx-labs/clarinet/releases (Homebrew builds from source on Intel Macs).
-- In an existing project, set `clarity_version = 7` and `epoch = "4.1"` for each contract in `contracts/Clarinet.toml` before deploying it to testnet or mainnet, then run `stacksdapp check && stacksdapp test`. `stacksdapp doctor` lists the contracts that still need it.
+- In an existing project, set `clarity_version = 7` and `epoch = "4.1"` for each contract in `contracts/Clarinet.toml` before deploying it to testnet or mainnet, then run `stacksdapp check && stacksdapp test`. `stacksdapp doctor` lists the contracts that still need it. A project created with 0.2.5 or earlier also needs newer Stacks packages, which `stacksdapp upgrade` raises from 0.2.7 on.
 - Because these are patch releases, `cargo install stacksdapp@0.2.5` without `--locked` now resolves the new libraries and behaves like 0.2.6.
 
 ### Changed
@@ -392,7 +411,8 @@ Initial public CLI draft.
 - Next.js frontend template with wallet connect and generated debug UI.
 - Tera templates for `contracts.ts`, `hooks.ts`, `DebugContracts.tsx`.
 
-[Unreleased]: https://github.com/scaffold-stack/scaffold-stack/compare/v0.2.6...HEAD
+[Unreleased]: https://github.com/scaffold-stack/scaffold-stack/compare/v0.2.7...HEAD
+[0.2.7]: https://github.com/scaffold-stack/scaffold-stack/compare/v0.2.6...v0.2.7
 [0.2.6]: https://github.com/scaffold-stack/scaffold-stack/compare/v0.2.5...v0.2.6
 [0.2.5]: https://github.com/scaffold-stack/scaffold-stack/compare/v0.2.3...v0.2.5
 [0.2.3]: https://github.com/scaffold-stack/scaffold-stack/compare/v0.2.2...v0.2.3
