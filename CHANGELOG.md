@@ -12,6 +12,12 @@ Stacks 4.1 (SIP-046) activated on testnet at burn block 45,300 and on mainnet at
 
 `stacksdapp` and `stacksdapp-scaffold` are **0.2.6**, `stacksdapp-deployer` is **0.2.4**, and `stacksdapp-process-supervisor` is **0.2.3**. Codegen stays at 0.2.2. Parser, shell, and watcher stay at 0.2.0.
 
+### Upgrading
+
+- Run `cargo install stacksdapp` and install Clarinet 4.3 or newer: `brew install clarinet` on Apple Silicon and Linux, or a release binary from https://github.com/stx-labs/clarinet/releases (Homebrew builds from source on Intel Macs).
+- In an existing project, set `clarity_version = 7` and `epoch = "4.1"` for each contract in `contracts/Clarinet.toml` before deploying it to testnet or mainnet, then run `stacksdapp check && stacksdapp test`. `stacksdapp doctor` lists the contracts that still need it.
+- Because these are patch releases, `cargo install stacksdapp@0.2.5` without `--locked` now resolves the new libraries and behaves like 0.2.6.
+
 ### Changed
 
 - **Clarinet 4.3.0 or newer is required.** `check`, `deploy`, and `stacksdapp dev` (devnet) exit with code 3 on an older Clarinet, and `doctor` reports it as a failure. Clarinet 4.3 runs stacks-node and stacks-signer 4.1.0 on devnet, with epoch 4.1 at burn 170.
@@ -32,6 +38,10 @@ Stacks 4.1 (SIP-046) activated on testnet at burn block 45,300 and on mainnet at
 - The SIP-009 template no longer triggers Clarinet's `unused_binding` lint on `get-token-uri`, whose `token-id` parameter the trait requires.
 - Install hints for a missing Clarinet no longer suggest `cargo install clarinet` (that crate is an empty placeholder). They point to Homebrew or the Clarinet release binaries.
 - `deploy` checks the target node's epoch (`/v2/pox`) and, in epoch 4.1, stops before signing when a contract is below Clarity 7. The message names each contract and the change to make. If the node cannot be reached, testnet and mainnet still require Clarity 7, since both are past 4.1.
+
+### Removed
+
+- `stacksdapp-process-supervisor` no longer exports `strip_pox5_node_fields`, `coinbase_address_from_block`, or `optimize_devnet_toml_for_fast_boot_with`, which served the removed pre-3.26 Clarinet workarounds. The `stacksdapp` CLI never called them.
 
 ---
 
@@ -382,7 +392,9 @@ Initial public CLI draft.
 - Next.js frontend template with wallet connect and generated debug UI.
 - Tera templates for `contracts.ts`, `hooks.ts`, `DebugContracts.tsx`.
 
-[Unreleased]: https://github.com/scaffold-stack/scaffold-stack/compare/v0.2.3...HEAD
+[Unreleased]: https://github.com/scaffold-stack/scaffold-stack/compare/v0.2.6...HEAD
+[0.2.6]: https://github.com/scaffold-stack/scaffold-stack/compare/v0.2.5...v0.2.6
+[0.2.5]: https://github.com/scaffold-stack/scaffold-stack/compare/v0.2.3...v0.2.5
 [0.2.3]: https://github.com/scaffold-stack/scaffold-stack/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/scaffold-stack/scaffold-stack/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/scaffold-stack/scaffold-stack/compare/v0.2.0...v0.2.1
