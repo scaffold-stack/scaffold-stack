@@ -15,7 +15,7 @@ stacksdapp doctor --strict   # CI: fail on warnings
 |-------------|-----|
 | Rust missing/old | Install via rustup.rs |
 | Node missing | Install Node 20+ |
-| Clarinet missing/old | `brew install clarinet` — need **3.23+** for C6 devnet |
+| Clarinet missing/old | Need **4.3+** for Clarity 7 / epoch 4.1. `brew upgrade clarinet`, or the binary from github.com/stx-labs/clarinet/releases |
 | Docker missing | Install Docker Desktop for devnet only |
 | Git hooks | `git config core.hooksPath .githooks` or `npm run setup-hooks` |
 
@@ -45,9 +45,10 @@ No scaffold-stacks project found...
 
 | Symptom | Action |
 |---------|--------|
-| Deploy never confirms | Chain may be stalled; use `--auto-deploy` or testnet |
+| Deploy never confirms | Chain may be stalled; `stacksdapp clean --force`, restart `stacksdapp dev`, deploy again, or use testnet |
 | Port in use | Stop parallel `clarinet devnet start`: `docker ps --filter name=devnet -q \| xargs docker stop`. `stacksdapp clean` resets a running chain to the snapshot and does not stop Docker |
-| Epoch burn wait | Expected for C5/C6; wait or use testnet |
+| Epoch burn wait | Expected: Clarity 7 waits for epoch 4.1 (burn 170); wait or use testnet |
+| "can only be deployed as Clarity 7" | The node is in epoch 4.1. Set `clarity_version = 7` and `epoch = "4.1"`, then `check` and `test`. See [clarity-versions.md](clarity-versions.md) |
 
 ## Devnet boot stuck
 
@@ -58,15 +59,15 @@ waiting for bitcoin-node / stacks-node...
 1. Ensure Docker is running
 2. Stop conflicting containers: `docker ps --filter name=devnet -q | xargs docker stop`
 3. `stacksdapp clean --force`
-4. Retry `stacksdapp dev --auto-deploy`
+4. Retry `stacksdapp dev`, then `stacksdapp deploy --network devnet` from another terminal
 5. Do not run manual `clarinet devnet start` alongside `stacksdapp dev`
 
-## Devnet stall after ~block 71
+## Devnet stall
 
-Known issue with long-running local devnet (PoX / signer timeout).
+The tip stops moving (`/v2/info` heights stay the same).
 
 **Workarounds:**
-- Deploy early: `stacksdapp dev --auto-deploy`
+- Keep `disable_stacks_api = true` in `settings/Devnet.toml`. With stacks-api on, a snapshot desync makes stacks-node retry `/new_block` forever and stop mining
 - Use testnet for deploy verification
 - Full reset: `stacksdapp clean --force`, restart Docker, retry
 
@@ -74,8 +75,9 @@ Testnet/mainnet deploy is unaffected.
 
 ## Clarity version / epoch mismatch
 
-- C5 requires `epoch = "3.4"` (not `"4.0"`)
+- C7 requires `epoch = "4.1"`
 - C6 requires `epoch = "4.0"`
+- C5 requires `epoch = "3.4"`
 - Regenerate plans: `cd contracts && clarinet deployments generate --devnet`
 
 Or: `stacksdapp add name --clarity-version 5`

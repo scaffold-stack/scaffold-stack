@@ -10,14 +10,14 @@ A Rust-powered CLI (`stacksdapp`) and Next.js template for building full-stack S
 |---|---|---|
 | **Rust** 1.75+ | [rustup.rs](https://rustup.rs) | Building the CLI |
 | **Node.js** 20+ | [nodejs.org](https://nodejs.org) | Frontend + contract tests |
-| **Clarinet** 3.23+ | `brew install clarinet` | Contract toolchain (C6 devnet requires 3.23+) |
+| **Clarinet** 4.3+ | `brew install clarinet` (Apple Silicon, Linux) or a [release binary](https://github.com/stx-labs/clarinet/releases) (any platform, including Intel Macs, where Homebrew builds from source) | Contract toolchain (Clarity 7 / epoch 4.1 requires 4.3+) |
 | **Leather or Xverse** | [leather.io](https://leather.io) | Wallet for testnet/mainnet |
 | **Docker Desktop** | [docker.com](https://docker.com) | Local devnet only |
 
 ```bash
 rustc --version      # rustc 1.75+
 node --version       # v20+
-clarinet --version   # clarinet 3.21+
+clarinet --version   # clarinet 4.3+
 ```
 
 ---
@@ -126,6 +126,12 @@ stacksdapp add nft   --template sip009   # SIP-009 NFT
 
 Each command creates the `.clar` file, updates `Clarinet.toml`, and regenerates all TypeScript bindings.
 
+### Clarity 7 (Stacks 4.1)
+
+New contracts are Clarity 7 (`epoch = "4.1"`). Since Stacks 4.1 activated (testnet burn block 45,300, mainnet Bitcoin block 979,500), testnet and mainnet accept a new contract only as Clarity 7. `stacksdapp deploy` reads the node's epoch and stops before signing if a contract is set to an older version.
+
+`stacksdapp add NAME --clarity-version 4|5|6` still works for simnet tests of older code. To deploy such a contract, set `clarity_version = 7` and `epoch = "4.1"` in `contracts/Clarinet.toml`, then run `stacksdapp check && stacksdapp test`: Clarity 7 type-checks more strictly (tuples with different fields, argument counts, `let` names that shadow top-level definitions). `stacksdapp doctor` lists contracts below Clarity 7.
+
 ### Run tests
 
 ```bash
@@ -181,7 +187,7 @@ stacksdapp dev --network devnet
 
 Pre-funded accounts from `contracts/settings/Devnet.toml` are available immediately. No real STX or wallet needed — on devnet the debug UI says **Choose Wallet** and lists those accounts.
 
-Clarinet older than 3.26 starts stacks-node 4.0.1, which stops mining at the first PoX reward-cycle boundary. `stacksdapp dev` points that devnet at stacks-node and stacks-signer 4.0.5, keeps Clarinet's devnet sBTC settings, stakes the devnet wallets before the next reward cycle, and mines a bitcoin block when the chain has been quiet. Clarinet's own miner takes over once it is running. Clarinet 3.26+ already ships this node. Testnet and mainnet are unchanged.
+Clarinet 4.3+ runs stacks-node and stacks-signer 4.1.0, with epoch 4.1 at burn block 170. Clarity 7 contracts wait for that height before `deploy` broadcasts them. A `Devnet.toml` that still pins a stacks-node image older than 4.1.0 (stacksdapp 0.2.4–0.2.5 pinned 4.0.5) has that pin removed, so Clarinet starts its own.
 
 ```bash
 stacksdapp clean   # reset a running devnet chain to the snapshot and clear generated files; does not stop Docker
@@ -243,6 +249,7 @@ my-app/
 | `stacksdapp add <name>` | Add a blank Clarity contract |
 | `stacksdapp add <name> --template sip010` | Add a SIP-010 fungible token |
 | `stacksdapp add <name> --template sip009` | Add a SIP-009 NFT |
+| `stacksdapp add <name> --clarity-version 6` | Add a contract at an older Clarity version (default 7; 4–6 are for simnet tests) |
 | `stacksdapp test` | Run contract + frontend tests |
 | `stacksdapp check` | Type-check all Clarity contracts |
 | `stacksdapp clean [--force]` | Remove generated files and devnet state |

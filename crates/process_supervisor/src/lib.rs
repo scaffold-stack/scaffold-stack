@@ -1,6 +1,5 @@
 use anyhow::{anyhow, Result};
 use colored::Colorize;
-use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -88,49 +87,8 @@ async fn dev_clarinet_toolchain(auto_deploy: bool, keep_state: bool) -> Result<(
         println!();
     }
 
-    // Clarinet 3.23 writes `rpc_ssl`, which stacks-node 4.0.5 rejects, and leaves
-    // burnchain.wallet_name empty, which 4.0.5 also rejects. The `pox_5_*` lines
-    // stay: 4.0.5 uses them to find the devnet sBTC contracts. Without them the
-    // miner looks up a mainnet sbtc-registry and cannot build the PoX anchor.
-    // Patch the file as it appears. Clarinet 3.26+ already emits a valid config
-    // and starts its own bitcoin miner, so it is left alone.
-    //
-    // stacks-node 4.0.5 will not extend the restored snapshot tenure. Clarinet
-    // only starts mining bitcoin after contract deployment, and deployment waits
-    // for a Stacks block. Until that miner is running, a quiet chain gets one
-    // bitcoin block so the node can publish a block-commit and leave the snapshot.
-    let nudge_bitcoin = !stacksdapp_deployer::clarinet_version_at_least(3, 26, 0);
-    let patcher = tokio::spawn(async move {
-        let mut wallet_ready = !nudge_bitcoin;
-        let mut stake_started = !nudge_bitcoin;
-        let mut last_nudge_check = Instant::now();
-        let mut observed_height: Option<u64> = None;
-        let mut height_since = Instant::now();
-        let mut miner_address: Option<String> = None;
-        loop {
-            let _ = patch_pox5_fields_in_cache().await;
-            if !wallet_ready {
-                wallet_ready = ensure_bitcoin_miner_wallet();
-            }
-            if nudge_bitcoin && wallet_ready && last_nudge_check.elapsed() >= BITCOIN_NUDGE_POLL {
-                last_nudge_check = Instant::now();
-                if !stake_started && stacks_node_accepts_connections() {
-                    stake_started = spawn_pox5_stake();
-                }
-                nudge_bitcoin_if_chain_is_quiet(
-                    &mut observed_height,
-                    &mut height_since,
-                    &mut miner_address,
-                );
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    });
-
     let mut clarinet = spawn_clarinet_foreground()?;
     let outcome = wait_for_clarinet_foreground(&mut clarinet).await;
-    patcher.abort();
-    let _ = patcher.await;
 
     match outcome? {
         ClarinetStop::Finished(status) if status.success() => Ok(()),
@@ -194,14 +152,9 @@ async fn finish_clarinet_after_signal(child: &mut Child) {
 
 fn spawn_clarinet_foreground() -> Result<Child> {
     // No --no-dashboard: this command's job is Clarinet's own toolchain view.
-    // Clarinet 3.23+ ships an epoch 4.0 / Clarity 6 snapshot. Older Clarinet needs
-    // --from-genesis so a hybrid snapshot does not stall after one tenure.
-    let mut args = vec!["devnet", "start"];
-    if !stacksdapp_deployer::clarinet_version_at_least(3, 23, 0) {
-        args.push("--from-genesis");
-    }
+    // Clarinet 4.3+ ships an epoch 4.1 snapshot and stacks-node 4.1.0.
     Command::new("clarinet")
-        .args(&args)
+        .args(["devnet", "start"])
         .current_dir("contracts")
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
@@ -209,7 +162,7 @@ fn spawn_clarinet_foreground() -> Result<Child> {
         .spawn()
         .map_err(|_| {
             anyhow!(
-                "clarinet is required. Install: brew install clarinet  OR  cargo install clarinet"
+                "clarinet is required. Install: brew install clarinet, or download a release from https://github.com/stx-labs/clarinet/releases"
             )
         })
 }
@@ -385,289 +338,6 @@ async fn dev_remote(network: &str) -> Result<()> {
     let _ = watcher.await;
 
     result
-}
-
-/// True when a generated Stacks.toml lost a field stacks-node 4.0.5 rejects.
-async fn patch_pox5_fields_in_cache() -> Result<bool> {
-    let cache = Path::new("contracts/.cache");
-    if !cache.is_dir() {
-        return Ok(false);
-    }
-    let mut removed_rejected = false;
-    let mut entries = fs::read_dir(cache).await?;
-    while let Some(entry) = entries.next_entry().await? {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if !name.starts_with("stacks-devnet-") {
-            continue;
-        }
-        let stacks_toml = entry.path().join("conf/Stacks.toml");
-        if !stacks_toml.is_file() {
-            continue;
-        }
-        if patch_stacks_toml_file(&stacks_toml).await? {
-            removed_rejected = true;
-        }
-    }
-    Ok(removed_rejected)
-}
-
-/// Returns true when the file contained a field stacks-node 4.0.5 rejects.
-async fn patch_stacks_toml_file(path: &Path) -> Result<bool> {
-    let raw = fs::read_to_string(path).await?;
-    let (updated, mut changed, removed_rejected) = strip_pox5_node_fields(&raw);
-    let updated = if !stacksdapp_deployer::clarinet_version_at_least(3, 26, 0) {
-        // Clarinet 3.23's proxy on 20445 does not forward /wallet/<name>.
-        // stacks-node 4.0.5 lists miner UTXOs there and will not finish startup
-        // until that call succeeds. The event observer on host:20445 stays put.
-        let (rewritten, rpc_changed) = point_burnchain_rpc_at_bitcoind(&updated);
-        changed |= rpc_changed;
-        rewritten
-    } else {
-        updated
-    };
-    if changed {
-        fs::write(path, updated).await?;
-    }
-    Ok(removed_rejected)
-}
-
-/// Clarinet 3.23 proxies Bitcoin RPC on port 20445 and does not forward `/wallet/<name>`.
-/// stacks-node 4.0.5 calls that path, so the miner talks to bitcoind's published RPC instead.
-fn point_burnchain_rpc_at_bitcoind(raw: &str) -> (String, bool) {
-    let mut changed = false;
-    let mut out = Vec::new();
-    for line in raw.lines() {
-        if line.trim() == "rpc_port = 20445" {
-            let indent = &line[..line.len() - line.trim_start().len()];
-            out.push(format!("{indent}rpc_port = 18443"));
-            changed = true;
-        } else {
-            out.push(line.to_string());
-        }
-    }
-    if !changed {
-        return (raw.to_string(), false);
-    }
-    let mut updated = out.join("\n");
-    if raw.ends_with('\n') && !updated.ends_with('\n') {
-        updated.push('\n');
-    }
-    (updated, true)
-}
-
-/// Clarinet's own miner runs every 45s once deployment finishes. Wait slightly
-/// longer than that before adding a block, so the two miners do not both fire.
-const BITCOIN_NUDGE_AFTER: Duration = Duration::from_secs(48);
-const BITCOIN_NUDGE_POLL: Duration = Duration::from_secs(5);
-
-fn nudge_bitcoin_if_chain_is_quiet(
-    observed_height: &mut Option<u64>,
-    height_since: &mut Instant,
-    miner_address: &mut Option<String>,
-) {
-    if !stacks_node_accepts_connections() {
-        return;
-    }
-    let Some(container) = bitcoin_container_name() else {
-        return;
-    };
-    let Some(height) = bitcoin_block_count(&container) else {
-        return;
-    };
-    if *observed_height != Some(height) {
-        *observed_height = Some(height);
-        *height_since = Instant::now();
-        return;
-    }
-    if height_since.elapsed() < BITCOIN_NUDGE_AFTER {
-        return;
-    }
-    if miner_address.is_none() {
-        *miner_address = bitcoin_miner_address(&container);
-    }
-    let Some(address) = miner_address.clone() else {
-        return;
-    };
-    if generate_to_miner(&container, &address) {
-        *height_since = Instant::now();
-    }
-}
-
-/// The epoch-4 snapshot has no PoX-5 stake for the next reward cycle. Clarinet
-/// does not submit one on a restored chain, and stacks-node then cannot mine
-/// the anchor block. Submit the devnet wallets' stake before the prepare phase.
-fn spawn_pox5_stake() -> bool {
-    let frontend = Path::new("frontend");
-    if !frontend
-        .join("node_modules/@stacks/transactions/package.json")
-        .is_file()
-    {
-        return false;
-    }
-    let script_path = std::env::temp_dir().join("stacksdapp-pox5-stake.mjs");
-    if std::fs::write(&script_path, include_str!("../pox5_stake.mjs")).is_err() {
-        return false;
-    }
-    let log_path = std::env::temp_dir().join("stacksdapp-pox5-stake.log");
-    let Ok(log) = std::fs::File::create(&log_path) else {
-        return false;
-    };
-    let Ok(log_err) = log.try_clone() else {
-        return false;
-    };
-    let frontend_dir = frontend
-        .canonicalize()
-        .unwrap_or_else(|_| frontend.to_path_buf());
-    std::process::Command::new("node")
-        .arg(&script_path)
-        .env("STACKSDAPP_FRONTEND", &frontend_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(log))
-        .stderr(Stdio::from(log_err))
-        .spawn()
-        .is_ok()
-}
-
-fn stacks_node_accepts_connections() -> bool {
-    let Ok(addr) = "127.0.0.1:20443".parse::<SocketAddr>() else {
-        return false;
-    };
-    TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok()
-}
-
-/// Drop burnchain fields stacks-node 4.0.5 rejects.
-/// An empty `wallet_name` is also filled: 4.0.5 refuses to mine without one.
-/// `pox_5_*` lines are kept; 4.0.5 still reads them.
-/// `(updated, changed, removed_rejected_field)`.
-pub fn strip_pox5_node_fields(raw: &str) -> (String, bool, bool) {
-    let mut out = Vec::new();
-    let mut removed_rejected = false;
-    let mut changed = false;
-    for line in raw.lines() {
-        let trimmed = line.trim_start();
-        if stacks_node_405_rejects(trimmed) {
-            removed_rejected = true;
-            changed = true;
-            continue;
-        }
-        if trimmed == "wallet_name = \"\"" {
-            let indent = &line[..line.len() - trimmed.len()];
-            out.push(format!("{indent}wallet_name = \"miner\""));
-            changed = true;
-            continue;
-        }
-        out.push(line.to_string());
-    }
-    if !changed {
-        return (raw.to_string(), false, false);
-    }
-    let mut updated = out.join("\n");
-    if raw.ends_with('\n') && !updated.ends_with('\n') {
-        updated.push('\n');
-    }
-    (updated, true, removed_rejected)
-}
-
-/// Keys removed from stacks-node config in 4.0.5. An unknown field aborts startup.
-fn stacks_node_405_rejects(trimmed: &str) -> bool {
-    const KEYS: &[&str] = &[
-        "rpc_ssl",
-        "commit_anchor_block_within",
-        "max_microblocks",
-        "chain_liveness_poll_time_secs",
-        "max_neighbors_per_host",
-        "max_clients_per_host",
-        "soft_max_neighbors_per_host",
-        "full_inv_sync_interval",
-    ];
-    KEYS.iter().any(|key| {
-        trimmed == *key
-            || trimmed.starts_with(&format!("{key} "))
-            || trimmed.starts_with(&format!("{key}="))
-    })
-}
-
-/// stacks-node 4.0.5 mines through a named Bitcoin wallet. Clarinet 3.23 leaves
-/// that wallet unset; create the same watch-only `miner` wallet Clarinet 3.26 creates.
-fn ensure_bitcoin_miner_wallet() -> bool {
-    let Some(name) = bitcoin_container_name() else {
-        return false;
-    };
-    if bitcoin_cli(&name, &["createwallet", "miner", "true"]).is_some() {
-        return true;
-    }
-    bitcoin_cli(&name, &["loadwallet", "miner"]).is_some()
-}
-
-fn bitcoin_container_name() -> Option<String> {
-    let output = std::process::Command::new("docker")
-        .args(["ps", "--format", "{{.Names}}", "--filter", "name=devnet"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    String::from_utf8(output.stdout)
-        .ok()?
-        .lines()
-        .map(str::trim)
-        .find(|name| name.contains("bitcoin-node"))
-        .map(str::to_string)
-}
-
-fn bitcoin_cli(container: &str, args: &[&str]) -> Option<String> {
-    let mut cmd = vec![
-        "exec",
-        container,
-        "bitcoin-cli",
-        "-regtest",
-        "-rpcuser=devnet",
-        "-rpcpassword=devnet",
-    ];
-    cmd.extend_from_slice(args);
-    let output = std::process::Command::new("docker")
-        .args(&cmd)
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    String::from_utf8(output.stdout)
-        .ok()
-        .map(|text| text.trim().to_string())
-}
-
-fn bitcoin_block_count(container: &str) -> Option<u64> {
-    bitcoin_cli(container, &["getblockcount"])?.parse().ok()
-}
-
-fn bitcoin_miner_address(container: &str) -> Option<String> {
-    let hash = bitcoin_cli(container, &["getbestblockhash"])?;
-    let block = bitcoin_cli(container, &["getblock", &hash, "2"])?;
-    coinbase_address_from_block(&block)
-}
-
-fn generate_to_miner(container: &str, address: &str) -> bool {
-    bitcoin_cli(container, &["generatetoaddress", "1", address]).is_some()
-}
-
-/// Coinbase payout of the latest regtest block. Clarinet mines to this address.
-pub fn coinbase_address_from_block(raw: &str) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
-    let txs = value.get("tx")?.as_array()?;
-    let coinbase = txs.iter().find(|tx| {
-        tx.get("vin")
-            .and_then(|vin| vin.as_array())
-            .map(|vin| vin.iter().any(|input| input.get("coinbase").is_some()))
-            .unwrap_or(false)
-    })?;
-    coinbase.get("vout")?.as_array()?.iter().find_map(|output| {
-        output
-            .pointer("/scriptPubKey/address")
-            .and_then(|address| address.as_str())
-            .map(str::to_string)
-    })
 }
 
 fn attach_next_output(child: &mut Child, ready: Option<oneshot::Sender<String>>) {
@@ -1559,20 +1229,12 @@ async fn ensure_devnet_fast_boot_settings() -> Result<()> {
         return Ok(());
     }
     let raw = fs::read_to_string(path).await?;
-    // Clarinet 3.26+ already starts stacks-node 4.0.5. Older Clarinet defaults to 4.0.1,
-    // whose signer halts at the first PoX reward-cycle boundary after the epoch 4.0 snapshot.
-    let pin_stacks_405 = !stacksdapp_deployer::clarinet_version_at_least(3, 26, 0);
-    let (updated, changed) = optimize_devnet_toml_for_fast_boot_with(&raw, pin_stacks_405);
+    let (updated, changed) = optimize_devnet_toml_for_fast_boot(&raw);
     if changed {
         fs::write(path, updated).await?;
-        let detail = if pin_stacks_405 {
-            "snapshot-compatible PoX stacking; stacks-node 4.0.5; explorers off"
-        } else {
-            "snapshot-compatible PoX stacking; explorers off"
-        };
-        stacksdapp_shell::println_human_safe(format!(
-            "[devnet] Applied fast-boot settings ({detail})."
-        ));
+        stacksdapp_shell::println_human_safe(
+            "[devnet] Applied fast-boot settings (snapshot-compatible PoX stacking; Clarinet's stacks-node; explorers off).",
+        );
     }
     Ok(())
 }
@@ -1624,18 +1286,13 @@ sbtc_balance = 1_000_000_000
 derivation = "m/44'/5757'/0'/0/0"
 "#;
 
-/// stacks-node / signer that can extend a tenure across a PoX reward-cycle boundary.
-const STACKS_NODE_IMAGE_405: &str = "ghcr.io/stacks-network/stacks-core:4.0.5-alpine";
-const STACKS_SIGNER_IMAGE_405: &str = "ghcr.io/stacks-network/stacks-signer:4.0.5-alpine";
-
-/// Pure rewrite helper (unit-tested). Does not pin stacks images.
+/// Pure rewrite helper (unit-tested).
+///
+/// stacksdapp 0.2.4–0.2.5 pinned stacks-node and stacks-signer 4.0.5 in `[devnet]`.
+/// stacks-node before 4.1.0 cannot run epoch 4.1, so an official image older than
+/// 4.1.0 is removed and Clarinet starts its own. A newer tag, or any non-official
+/// image, is left as written.
 pub fn optimize_devnet_toml_for_fast_boot(raw: &str) -> (String, bool) {
-    optimize_devnet_toml_for_fast_boot_with(raw, false)
-}
-
-/// When `pin_stacks_405` is set, Clarinet older than 3.26 is pointed at stacks-node 4.0.5.
-/// A newer official tag, or any non-official image, is left as written.
-pub fn optimize_devnet_toml_for_fast_boot_with(raw: &str, pin_stacks_405: bool) -> (String, bool) {
     let mut out: Vec<String> = Vec::new();
     let mut in_devnet = false;
     let mut saw_devnet = false;
@@ -1643,8 +1300,6 @@ pub fn optimize_devnet_toml_for_fast_boot_with(raw: &str, pin_stacks_405: bool) 
     let mut has_stacks_explorer = false;
     let mut has_stacks_api = false;
     let mut has_block_time = false;
-    let mut has_node_image = false;
-    let mut has_signer_image = false;
 
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -1678,25 +1333,8 @@ pub fn optimize_devnet_toml_for_fast_boot_with(raw: &str, pin_stacks_405: bool) 
                 out.push("bitcoin_controller_block_time = 45_000".to_string());
                 continue;
             }
-            if pin_stacks_405 {
-                if let Some(line) = rewrite_stacks_image_line(
-                    trimmed,
-                    "stacks_node_image_url",
-                    STACKS_NODE_IMAGE_405,
-                ) {
-                    has_node_image = true;
-                    out.push(line);
-                    continue;
-                }
-                if let Some(line) = rewrite_stacks_image_line(
-                    trimmed,
-                    "stacks_signer_image_url",
-                    STACKS_SIGNER_IMAGE_405,
-                ) {
-                    has_signer_image = true;
-                    out.push(line);
-                    continue;
-                }
+            if is_stale_stacks_image_line(trimmed) {
+                continue;
             }
         }
 
@@ -1726,18 +1364,6 @@ pub fn optimize_devnet_toml_for_fast_boot_with(raw: &str, pin_stacks_405: bool) 
                     final_out.push("bitcoin_controller_block_time = 45_000".to_string());
                     injected = true;
                 }
-                if pin_stacks_405 && !has_node_image {
-                    final_out.push(format!(
-                        "stacks_node_image_url = \"{STACKS_NODE_IMAGE_405}\""
-                    ));
-                    injected = true;
-                }
-                if pin_stacks_405 && !has_signer_image {
-                    final_out.push(format!(
-                        "stacks_signer_image_url = \"{STACKS_SIGNER_IMAGE_405}\""
-                    ));
-                    injected = true;
-                }
             }
         }
         out = final_out;
@@ -1748,14 +1374,6 @@ pub fn optimize_devnet_toml_for_fast_boot_with(raw: &str, pin_stacks_405: bool) 
         out.push("disable_stacks_explorer = true".to_string());
         out.push("disable_stacks_api = true".to_string());
         out.push("bitcoin_controller_block_time = 45_000".to_string());
-        if pin_stacks_405 {
-            out.push(format!(
-                "stacks_node_image_url = \"{STACKS_NODE_IMAGE_405}\""
-            ));
-            out.push(format!(
-                "stacks_signer_image_url = \"{STACKS_SIGNER_IMAGE_405}\""
-            ));
-        }
         injected = true;
     }
 
@@ -1791,23 +1409,27 @@ pub fn optimize_devnet_toml_for_fast_boot_with(raw: &str, pin_stacks_405: bool) 
     (updated, changed)
 }
 
-fn rewrite_stacks_image_line(trimmed: &str, key: &str, pinned: &str) -> Option<String> {
-    let rest = trimmed.strip_prefix(key)?;
-    if !(rest.starts_with(' ') || rest.starts_with('=')) {
-        return None;
-    }
-    let value = trimmed
-        .split_once('=')
-        .map(|(_, value)| value.trim().trim_matches('"'))
-        .unwrap_or("");
-    if official_stacks_image_older_than_405(value) {
-        Some(format!("{key} = \"{pinned}\""))
-    } else {
-        Some(trimmed.to_string())
-    }
+/// An uncommented `stacks_node_image_url` / `stacks_signer_image_url` naming an
+/// official image older than 4.1.0.
+fn is_stale_stacks_image_line(trimmed: &str) -> bool {
+    ["stacks_node_image_url", "stacks_signer_image_url"]
+        .iter()
+        .any(|key| {
+            let Some(rest) = trimmed.strip_prefix(key) else {
+                return false;
+            };
+            if !(rest.starts_with(' ') || rest.starts_with('=')) {
+                return false;
+            }
+            let value = trimmed
+                .split_once('=')
+                .map(|(_, value)| value.trim().trim_matches('"'))
+                .unwrap_or("");
+            official_stacks_image_older_than_410(value)
+        })
 }
 
-fn official_stacks_image_older_than_405(url: &str) -> bool {
+fn official_stacks_image_older_than_410(url: &str) -> bool {
     if !url.starts_with("ghcr.io/stacks-network/stacks-") {
         return false;
     }
@@ -1825,7 +1447,7 @@ fn official_stacks_image_older_than_405(url: &str) -> bool {
     let Some(patch) = parts.next().and_then(|part| part.parse::<u32>().ok()) else {
         return false;
     };
-    (major, minor, patch) < (4, 0, 5)
+    (major, minor, patch) < (4, 1, 0)
 }
 
 fn snapshot_pox_orders_complete(raw: &str) -> bool {
@@ -1893,79 +1515,7 @@ async fn shutdown_child(name: &str, child: &mut Child) {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        coinbase_address_from_block, optimize_devnet_toml_for_fast_boot,
-        optimize_devnet_toml_for_fast_boot_with, strip_pox5_node_fields, upsert_env_assignment,
-    };
-
-    #[test]
-    fn strip_pox5_node_fields_keeps_devnet_sbtc_contracts() {
-        let raw = r#"[node]
-working_dir = "/devnet"
-rpc_bind = "0.0.0.0:20443"
-pox_5_sbtc_contract = "ST1PQHQKV0RJXZFY1DGX8MNSNYVE3VGZJSRTPGZGM.sbtc-token"
-pox_5_sbtc_registry_contract = "ST1PQHQKV0RJXZFY1DGX8MNSNYVE3VGZJSRTPGZGM.sbtc-registry"
-pox_5_bond_admin = "ST1PQHQKV0RJXZFY1DGX8MNSNYVE3VGZJSRTPGZGM"
-
-[connection_options]
-auth_token = "12345"
-"#;
-        let (updated, changed, rejected) = strip_pox5_node_fields(raw);
-        assert!(!changed);
-        assert!(!rejected);
-        assert!(updated.contains("pox_5_sbtc_registry_contract"));
-        assert!(updated.contains("rpc_bind = \"0.0.0.0:20443\""));
-        assert!(updated.contains("auth_token = \"12345\""));
-    }
-
-    #[test]
-    fn strip_pox5_node_fields_noop_when_absent() {
-        let raw = "[node]\nrpc_bind = \"0.0.0.0:20443\"\n";
-        let (updated, changed, rejected) = strip_pox5_node_fields(raw);
-        assert!(!changed);
-        assert!(!rejected);
-        assert_eq!(updated, raw);
-    }
-
-    #[test]
-    fn strip_pox5_node_fields_drops_keys_stacks_node_405_rejects() {
-        let raw = "[burnchain]\nmode = \"krypton\"\nrpc_ssl = false\nusername = \"devnet\"\n";
-        let (updated, changed, rejected) = strip_pox5_node_fields(raw);
-        assert!(changed);
-        assert!(rejected);
-        assert!(!updated.contains("rpc_ssl"));
-        assert!(updated.contains("mode = \"krypton\""));
-        assert!(updated.contains("username = \"devnet\""));
-    }
-
-    #[test]
-    fn coinbase_address_from_block_reads_miner_payout() {
-        let raw = r#"{"tx":[{"vin":[{"coinbase":"00"}],"vout":[{"value":50,"scriptPubKey":{"address":"mr1iPkD9N3RJZZxXRk7xF9d36gffa6exNC"}}]}]}"#;
-        assert_eq!(
-            coinbase_address_from_block(raw).as_deref(),
-            Some("mr1iPkD9N3RJZZxXRk7xF9d36gffa6exNC")
-        );
-    }
-
-    #[test]
-    fn burnchain_rpc_targets_bitcoind_when_proxy_cannot_serve_wallets() {
-        let raw = "[burnchain]\nrpc_port = 20445\npeer_port = 18444\nendpoint = \"host.docker.internal:20445\"\n";
-        let (updated, changed) = super::point_burnchain_rpc_at_bitcoind(raw);
-        assert!(changed);
-        assert!(updated.contains("rpc_port = 18443"));
-        assert!(updated.contains("host.docker.internal:20445"));
-        assert!(!updated.contains("rpc_port = 20445"));
-    }
-
-    #[test]
-    fn strip_pox5_node_fields_sets_miner_wallet_name() {
-        let raw = "[burnchain]\nmode = \"krypton\"\nwallet_name = \"\"\nusername = \"devnet\"\n";
-        let (updated, changed, rejected) = strip_pox5_node_fields(raw);
-        assert!(changed);
-        assert!(!rejected);
-        assert!(updated.contains("wallet_name = \"miner\""));
-        assert!(!updated.contains("wallet_name = \"\""));
-    }
+    use super::{optimize_devnet_toml_for_fast_boot, upsert_env_assignment};
 
     #[test]
     fn upsert_env_assignment_preserves_other_values() {
@@ -2128,7 +1678,7 @@ bitcoin_controller_block_time = 1_000
     }
 
     #[test]
-    fn optimize_devnet_toml_pins_stacks_node_405_on_older_clarinet() {
+    fn optimize_devnet_toml_drops_stacks_images_older_than_410() {
         let raw = r#"[network]
 name = "devnet"
 
@@ -2137,18 +1687,14 @@ disable_bitcoin_explorer = true
 disable_stacks_explorer = true
 disable_stacks_api = true
 bitcoin_controller_block_time = 45_000
-stacks_node_image_url = "ghcr.io/stacks-network/stacks-core:4.0.1-alpine"
-stacks_signer_image_url = "ghcr.io/stacks-network/stacks-signer:4.0.1-alpine"
+stacks_node_image_url = "ghcr.io/stacks-network/stacks-core:4.0.5-alpine"
+stacks_signer_image_url = "ghcr.io/stacks-network/stacks-signer:4.0.5-alpine"
 "#;
-        let (updated, changed) = optimize_devnet_toml_for_fast_boot_with(raw, true);
+        let (updated, changed) = optimize_devnet_toml_for_fast_boot(raw);
         assert!(changed);
-        assert!(updated.contains(
-            "stacks_node_image_url = \"ghcr.io/stacks-network/stacks-core:4.0.5-alpine\""
-        ));
-        assert!(updated.contains(
-            "stacks_signer_image_url = \"ghcr.io/stacks-network/stacks-signer:4.0.5-alpine\""
-        ));
-        assert!(!updated.contains("4.0.1"));
+        assert!(!updated.contains("stacks_node_image_url"));
+        assert!(!updated.contains("stacks_signer_image_url"));
+        assert!(!updated.contains("4.0.5"));
     }
 
     #[test]
@@ -2158,12 +1704,11 @@ name = "devnet"
 
 [devnet]
 stacks_node_image_url = "ghcr.io/example/stacks-core:9.0.0"
-stacks_signer_image_url = "ghcr.io/stacks-network/stacks-signer:4.0.6-alpine"
+stacks_signer_image_url = "ghcr.io/stacks-network/stacks-signer:4.1.0-alpine"
 "#;
-        let (updated, _) = optimize_devnet_toml_for_fast_boot_with(raw, true);
+        let (updated, _) = optimize_devnet_toml_for_fast_boot(raw);
         assert!(updated.contains("ghcr.io/example/stacks-core:9.0.0"));
-        assert!(updated.contains("stacks-signer:4.0.6-alpine"));
-        assert!(!updated.contains("stacks-core:4.0.5-alpine"));
+        assert!(updated.contains("stacks-signer:4.1.0-alpine"));
     }
 
     #[test]

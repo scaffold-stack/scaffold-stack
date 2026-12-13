@@ -54,6 +54,7 @@ pub async fn run(strict: bool) -> Result<()> {
         check_git_hooks().await,
         check_deploy_mnemonics().await,
         check_devnet_epochs().await,
+        check_contract_clarity_versions().await,
         check_stacksdapp().await,
     ];
 
@@ -255,58 +256,75 @@ async fn check_node() -> Check {
 }
 
 async fn check_clarinet() -> Check {
-    match version_output("clarinet", &["--version"]).await {
-        Some(v) => {
-            let version = v
-                .trim()
-                .trim_start_matches("clarinet ")
-                .split_whitespace()
-                .next()
-                .unwrap_or("?")
-                .to_string();
-            let major: u32 = version
-                .split('.')
-                .next()
-                .unwrap_or("0")
-                .parse()
-                .unwrap_or(0);
-            if major < 3 {
-                Check {
-                    name: "Clarinet",
-                    result: CheckResult::Warn(format!(
-                        "{version} — Clarinet 3.23+ required for Clarity 6. \
-                         Run: brew upgrade clarinet  OR  cargo install clarinet --locked"
-                    )),
-                }
-            } else if meets_semver(&version, 3, 23) {
-                Check {
-                    name: "Clarinet",
-                    result: CheckResult::Ok(version),
-                }
-            } else if meets_semver(&version, 3, 21) {
-                Check {
-                    name: "Clarinet",
-                    result: CheckResult::Warn(format!(
-                        "{version} — Clarinet 3.23+ recommended (Clarity 6 devnet / epoch 4.0 at burn 163). \
-                         Run: brew upgrade clarinet"
-                    )),
-                }
-            } else {
-                Check {
-                    name: "Clarinet",
-                    result: CheckResult::Warn(format!(
-                        "{version} — Clarinet 3.23+ required for Clarity 6. \
-                         Run: brew upgrade clarinet  OR  cargo install clarinet --locked"
-                    )),
-                }
+    let version = version_output("clarinet", &["--version"]).await.map(|v| {
+        v.trim()
+            .trim_start_matches("clarinet ")
+            .split_whitespace()
+            .next()
+            .unwrap_or("?")
+            .to_string()
+    });
+    match (version, stacksdapp_deployer::clarinet_requirement_problem()) {
+        (Some(version), None) => Check {
+            name: "Clarinet",
+            result: CheckResult::Ok(version),
+        },
+        (_, Some(problem)) => Check {
+            name: "Clarinet",
+            result: CheckResult::Fail(problem),
+        },
+        (None, None) => Check {
+            name: "Clarinet",
+            result: CheckResult::Fail("not found. Install: brew install clarinet, or download a release from https://github.com/stx-labs/clarinet/releases".into()),
+        },
+    }
+}
+
+/// Since Stacks 4.1 testnet and mainnet accept new contracts only as Clarity 7.
+async fn check_contract_clarity_versions() -> Check {
+    const NAME: &str = "Contract Clarity versions";
+    let Some(root) = std::env::current_dir()
+        .ok()
+        .and_then(|cwd| find_scaffold_root(&cwd))
+    else {
+        return Check {
+            name: NAME,
+            result: CheckResult::Ok("not in a scaffold project".into()),
+        };
+    };
+    let Ok(raw) = tokio::fs::read_to_string(root.join("contracts/Clarinet.toml")).await else {
+        return Check {
+            name: NAME,
+            result: CheckResult::Ok("no Clarinet.toml".into()),
+        };
+    };
+    let versions = match stacksdapp_deployer::epochs::manifest_clarity_versions(&raw) {
+        Ok(v) => v,
+        Err(e) => {
+            return Check {
+                name: NAME,
+                result: CheckResult::Warn(format!("{e:#}")),
             }
         }
-        None => Check {
-            name: "Clarinet",
-            result: CheckResult::Fail(
-                "not found. Install: brew install clarinet  OR  cargo install clarinet".into(),
-            ),
-        },
+    };
+    let below = stacksdapp_deployer::epochs::contracts_below_clarity_7(&versions, None);
+    if below.is_empty() {
+        return Check {
+            name: NAME,
+            result: CheckResult::Ok(format!("{} contract(s), all Clarity 7", versions.len())),
+        };
+    }
+    let list = below
+        .iter()
+        .map(|(name, version)| format!("{name} (Clarity {version})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Check {
+        name: NAME,
+        result: CheckResult::Warn(format!(
+            "{list} — fine for simnet tests, but testnet and mainnet accept only Clarity 7 since Stacks 4.1. \
+             Set clarity_version = 7 and epoch = \"4.1\" in contracts/Clarinet.toml before deploying."
+        )),
     }
 }
 
@@ -421,7 +439,7 @@ async fn check_devnet_epochs() -> Check {
         return Check {
             name: "Devnet epochs",
             result: CheckResult::Warn(
-                "Devnet.toml contains [epochs] — this overrides Clarinet 3.23+ defaults and can block epoch 4.0 / Clarity 6. Remove [epochs] or add epoch_4_0, then run stacksdapp clean.".into(),
+                "Devnet.toml contains [epochs] — this overrides Clarinet's defaults and can block epoch 4.1 / Clarity 7. Remove [epochs] or add epoch_4_1, then run stacksdapp clean.".into(),
             ),
         };
     }

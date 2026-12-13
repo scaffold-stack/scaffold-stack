@@ -6,6 +6,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [0.2.6] — 2026-12-13
+
+Stacks 4.1 (SIP-046) activated on testnet at burn block 45,300 and on mainnet at Bitcoin block 979,500. A node in epoch 4.1 accepts a new contract only as Clarity 7, sent without a version.
+
+`stacksdapp` and `stacksdapp-scaffold` are **0.2.6**, `stacksdapp-deployer` is **0.2.4**, and `stacksdapp-process-supervisor` is **0.2.3**. Codegen stays at 0.2.2. Parser, shell, and watcher stay at 0.2.0.
+
+### Changed
+
+- **Clarinet 4.3.0 or newer is required.** `check`, `deploy`, and `stacksdapp dev` (devnet) exit with code 3 on an older Clarinet, and `doctor` reports it as a failure. Clarinet 4.3 runs stacks-node and stacks-signer 4.1.0 on devnet, with epoch 4.1 at burn 170.
+- New projects and `stacksdapp add` default to Clarity 7 with `epoch = "4.1"`. `--clarity-version 4|5|6` still works for simnet tests, and `add` warns that those versions cannot be deployed.
+- Contract templates use `@stacks/clarinet-sdk` 4.3.0, `@stacks/transactions` 7.8.0, and `vitest-environment-clarinet` 4. The frontend template uses `@stacks/clarinet-sdk` 4.3.0 (ABI export reads Clarity 7) and `@stacks/transactions` 7.8.0, and lists `@scure/bip32`, `@scure/bip39`, and `@stacks/common` as its own dependencies.
+- Devnet deploy reads the epoch schedule from the running node and waits for each contract's epoch, so Clarity 7 waits for epoch 4.1.
+- `stacksdapp dev` no longer patches Clarinet's node config, pins stacks-node 4.0.5, stakes devnet wallets, or mines Bitcoin blocks itself. Those workarounds were for Clarinet older than 3.26. A `Devnet.toml` that still pins an official stacks-node or stacks-signer image older than 4.1.0 has that line removed.
+- `doctor` lists contracts below Clarity 7.
+- New projects no longer write `[repl.analysis]` with `check_checker` into `Clarinet.toml`. Clarinet 4 removed check_checker and ignores that section with a warning on every run; Clarinet's default lints apply.
+- The bundled agent skill covers Clarity 7, the epoch 4.1 deploy rules, and the three-terminal devnet flow. It no longer recommends the unused `--auto-deploy` flag.
+
+### Fixed
+
+- Testnet and mainnet deploys failed after Stacks 4.1: the direct broadcast sent a versioned publish naming Clarity 6, which epoch 4.1 rejects. Clarity 7 contracts now go out as an unversioned publish.
+- `deploy --wait-confirm` on testnet or mainnet recorded the block height of a local devnet (or 0) in `deployments.json`. It now reads the tip from the network it deployed to.
+- On devnet, a contract call that returned `(err …)` showed as `success` in the frontend, because without stacks-api or a node tx index the status came only from the sender nonce. The devnet frontend now replays recent blocks on the node (`/v3/blocks/replay`) to read each result, so an abort shows the error, as on testnet. Devnet writes set the nonce from the node, so the browser no longer logs 404s from Hiro API routes that devnet does not run. Devnet RPC calls from the frontend time out after 15 seconds, so a stalled request is retried instead of leaving a status on pending.
+- Devnet writes from the frontend set a fixed 0.1 STX fee instead of asking the node's fee estimator. The estimator can be unavailable on a young chain (its fallback asks a Hiro API devnet does not run) or slow under load, and either failed the call before broadcast.
+- The SIP-009 template no longer triggers Clarinet's `unused_binding` lint on `get-token-uri`, whose `token-id` parameter the trait requires.
+- Install hints for a missing Clarinet no longer suggest `cargo install clarinet` (that crate is an empty placeholder). They point to Homebrew or the Clarinet release binaries.
+- `deploy` checks the target node's epoch (`/v2/pox`) and, in epoch 4.1, stops before signing when a contract is below Clarity 7. The message names each contract and the change to make. If the node cannot be reached, testnet and mainnet still require Clarity 7, since both are past 4.1.
+
+---
+
 ## [0.2.5] — 2026-11-01
 
 `stacksdapp` and `stacksdapp-scaffold` are **0.2.5**. `stacksdapp-deployer` is **0.2.3**. `stacksdapp-process-supervisor` is **0.2.2**. Codegen stays at 0.2.2. Parser, shell, and watcher stay at 0.2.0.
