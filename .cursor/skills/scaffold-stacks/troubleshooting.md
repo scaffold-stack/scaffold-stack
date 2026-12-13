@@ -40,6 +40,7 @@ No scaffold-stacks project found...
 | Interactive prompt hangs | Add `--yes` |
 | Tx in mempool, not confirmed | Normal without `--wait-confirm`; check explorer |
 | Wrong network | Match `--network` to settings and wallet |
+| "Deploying Clarity 7 needs 7.8.0 or newer" | Project from before 0.2.6. Run `stacksdapp upgrade` to raise `@stacks/transactions`, then deploy again |
 
 ### Devnet
 
@@ -48,6 +49,7 @@ No scaffold-stacks project found...
 | Deploy never confirms | Chain may be stalled; `stacksdapp clean --force`, restart `stacksdapp dev`, deploy again, or use testnet |
 | Port in use | Stop parallel `clarinet devnet start`: `docker ps --filter name=devnet -q \| xargs docker stop`. `stacksdapp clean` resets a running chain to the snapshot and does not stop Docker |
 | Epoch burn wait | Expected: Clarity 7 waits for epoch 4.1 (burn 170); wait or use testnet |
+| "Deploying Clarity 7 needs 7.8.0 or newer" | The project's `@stacks/transactions` is older than 7.8 and would publish as Clarity 4. Run `stacksdapp upgrade`, then deploy again |
 | "can only be deployed as Clarity 7" | The node is in epoch 4.1. Set `clarity_version = 7` and `epoch = "4.1"`, then `check` and `test`. See [clarity-versions.md](clarity-versions.md) |
 
 ## Devnet boot stuck

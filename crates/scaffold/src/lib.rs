@@ -643,6 +643,8 @@ pub async fn upgrade_project() -> Result<()> {
             created_config = Some(PathBuf::from(stacksdapp_shell::CONFIG_FILE));
         }
         ensure_contract_support_files(Path::new("contracts"), Path::new("frontend"), None).await?;
+        raise_template_packages(Path::new("contracts"), DEFAULT_CONTRACTS_PACKAGE_JSON).await?;
+        raise_template_packages(Path::new("frontend"), frontend_template_package_json()?).await?;
         run_npm_install(Path::new("frontend"), "frontend", "[upgrade]").await?;
         run_npm_install(Path::new("contracts"), "contracts", "[upgrade]").await?;
         stacksdapp_codegen::generate_all().await?;
@@ -1768,6 +1770,169 @@ async fn run_npm_install_with_feedback(
     Ok(())
 }
 
+fn frontend_template_package_json() -> Result<&'static str> {
+    FRONTEND_TEMPLATE
+        .get_file("package.json")
+        .and_then(|f| f.contents_utf8())
+        .ok_or_else(|| anyhow!("frontend template package.json is missing"))
+}
+
+/// A package in a project that is older than the version new projects get.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PackageRaise {
+    name: String,
+    /// The project's current spec, or `None` when the project does not list it.
+    from: Option<String>,
+    /// The template's spec, installed as written.
+    to: String,
+    dev: bool,
+}
+
+/// Packages `upgrade` keeps at the template's minimum: Stacks 4.1 needs
+/// `@stacks/clarinet-sdk` 4.3+ (epoch 4.1) and `@stacks/transactions` 7.8+
+/// (unversioned Clarity 7 publish), and the frontend helpers import the rest.
+fn is_managed_package(name: &str) -> bool {
+    name.starts_with("@stacks/")
+        || name.starts_with("@scure/")
+        || name == "vitest-environment-clarinet"
+}
+
+/// Lowest version a dependency spec allows (`^7.8.0` → 7.8.0, `^7` → 7.0.0).
+/// `None` for specs that are not a plain version range (tags, URLs, `workspace:`).
+fn spec_minimum(spec: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = spec.trim();
+    let rest = trimmed.trim_start_matches(['^', '~', '=', '>', 'v', ' ']);
+    let numeric: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    let numeric = numeric.trim_end_matches('.');
+    if numeric.is_empty() || rest.contains("||") || trimmed.starts_with('<') {
+        return None;
+    }
+    let mut parts = numeric.split('.').map(|p| p.parse::<u64>());
+    let major = parts.next()?.ok()?;
+    let minor = parts.next().unwrap_or(Ok(0)).ok()?;
+    let patch = parts.next().unwrap_or(Ok(0)).ok()?;
+    Some((major, minor, patch))
+}
+
+/// Managed template packages the project is missing or lists below the template minimum.
+/// Specs that cannot be compared (tags, URLs, `workspace:`) are left alone.
+fn package_raises(project_json: &str, template_json: &str) -> Result<Vec<PackageRaise>> {
+    let project: serde_json::Value = serde_json::from_str(project_json)
+        .map_err(|e| anyhow!("Could not read package.json: {e}"))?;
+    let template: serde_json::Value = serde_json::from_str(template_json)?;
+    let section = |value: &serde_json::Value, key: &str| {
+        value
+            .get(key)
+            .and_then(|v| v.as_object())
+            .cloned()
+            .unwrap_or_default()
+    };
+    let project_deps = section(&project, "dependencies");
+    let project_dev = section(&project, "devDependencies");
+
+    let mut raises = Vec::new();
+    for (template_key, template_dev) in [("dependencies", false), ("devDependencies", true)] {
+        for (name, spec) in section(&template, template_key) {
+            let Some(to) = spec.as_str() else { continue };
+            if !is_managed_package(&name) {
+                continue;
+            }
+            let current = project_dev
+                .get(&name)
+                .map(|v| (v, true))
+                .or_else(|| project_deps.get(&name).map(|v| (v, false)));
+            match current {
+                None => raises.push(PackageRaise {
+                    name: name.clone(),
+                    from: None,
+                    to: to.to_string(),
+                    dev: template_dev,
+                }),
+                Some((value, dev)) => {
+                    let Some(from) = value.as_str() else { continue };
+                    if let (Some(have), Some(want)) = (spec_minimum(from), spec_minimum(to)) {
+                        if have < want {
+                            raises.push(PackageRaise {
+                                name: name.clone(),
+                                from: Some(from.to_string()),
+                                to: to.to_string(),
+                                dev,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(raises)
+}
+
+/// Raise managed packages in `dir/package.json` to the template's versions with
+/// `npm install`, which updates the lock file and keeps the file's own layout.
+async fn raise_template_packages(dir: &Path, template_json: &str) -> Result<()> {
+    let package_json = dir.join("package.json");
+    if !package_json.exists() {
+        return Ok(());
+    }
+    let raw = tokio::fs::read_to_string(&package_json).await?;
+    let raises = package_raises(&raw, template_json)?;
+    if raises.is_empty() {
+        return Ok(());
+    }
+    let scope = dir.display();
+    let summary = raises
+        .iter()
+        .map(|r| match &r.from {
+            Some(from) => format!("{} {from} → {}", r.name, r.to),
+            None => format!("{} (added) {}", r.name, r.to),
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    println!("[upgrade] Raising Stacks packages in {scope}/: {summary}");
+
+    for dev in [false, true] {
+        for exact in [false, true] {
+            let group: Vec<String> = raises
+                .iter()
+                .filter(|r| r.dev == dev && r.to.starts_with(|c: char| c.is_ascii_digit()) == exact)
+                .map(|r| format!("{}@{}", r.name, r.to))
+                .collect();
+            if group.is_empty() {
+                continue;
+            }
+            let mut cmd = Command::new("npm");
+            cmd.args(["install", "--no-audit", "--no-fund", "--progress=false"]);
+            if dev {
+                cmd.arg("--save-dev");
+            }
+            if exact {
+                cmd.arg("--save-exact");
+            }
+            let output = cmd
+                .args(&group)
+                .current_dir(dir)
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .output()
+                .await
+                .map_err(|e| anyhow!("Failed to run npm in {scope}/: {e}"))?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let tail: Vec<&str> = stderr.lines().rev().take(8).collect();
+                return Err(anyhow!(
+                    "npm install {} failed in {scope}/:\n{}",
+                    group.join(" "),
+                    tail.into_iter().rev().collect::<Vec<_>>().join("\n")
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn parse_npm_dep_hint(line: &str) -> Option<String> {
     // Example npm verbose line:
     // npm http fetch GET 200 https://registry.npmjs.org/react 123ms (cache hit)
@@ -1931,6 +2096,114 @@ fn is_valid_identifier_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // package.json files written by stacksdapp 0.2.5 (Stacks packages only).
+    const CONTRACTS_025: &str = r#"{"devDependencies": {
+        "@stacks/clarinet-sdk": "3.23.1", "@stacks/transactions": "7.6.0",
+        "typescript": "^5", "vitest-environment-clarinet": "^3.0.0"}}"#;
+    const FRONTEND_025: &str = r#"{"dependencies": {
+        "@stacks/connect": "^8", "@stacks/transactions": "^7", "@stacks/network": "^7",
+        "next": "15.0.0"}, "devDependencies": {"@stacks/clarinet-sdk": "3.21.0"}}"#;
+
+    fn raise_map(
+        raises: &[PackageRaise],
+    ) -> std::collections::BTreeMap<&str, (Option<&str>, &str, bool)> {
+        raises
+            .iter()
+            .map(|r| (r.name.as_str(), (r.from.as_deref(), r.to.as_str(), r.dev)))
+            .collect()
+    }
+
+    #[test]
+    fn spec_minimum_reads_plain_ranges_only() {
+        assert_eq!(spec_minimum("7.8.0"), Some((7, 8, 0)));
+        assert_eq!(spec_minimum("^7.8.0"), Some((7, 8, 0)));
+        assert_eq!(spec_minimum("^7"), Some((7, 0, 0)));
+        assert_eq!(spec_minimum("~4.3"), Some((4, 3, 0)));
+        assert_eq!(spec_minimum(">=1.6.0"), Some((1, 6, 0)));
+        assert_eq!(spec_minimum("7.x"), Some((7, 0, 0)));
+        assert_eq!(spec_minimum("4.3.0-rc.1"), Some((4, 3, 0)));
+        assert_eq!(spec_minimum("latest"), None);
+        assert_eq!(spec_minimum("workspace:*"), None);
+        assert_eq!(spec_minimum("github:stx-labs/stacks.js"), None);
+        assert_eq!(spec_minimum("<8"), None);
+        assert_eq!(spec_minimum("^6 || ^7"), None);
+    }
+
+    #[test]
+    fn upgrade_raises_contracts_packages_from_025() {
+        let raises = package_raises(CONTRACTS_025, DEFAULT_CONTRACTS_PACKAGE_JSON).unwrap();
+        let map = raise_map(&raises);
+        assert_eq!(map["@stacks/clarinet-sdk"], (Some("3.23.1"), "4.3.0", true));
+        assert_eq!(map["@stacks/transactions"], (Some("7.6.0"), "7.8.0", true));
+        assert_eq!(
+            map["vitest-environment-clarinet"],
+            (Some("^3.0.0"), "^4.0.0", true)
+        );
+        assert!(
+            !map.contains_key("typescript"),
+            "only Stacks packages are managed"
+        );
+        assert_eq!(raises.len(), 3);
+    }
+
+    #[test]
+    fn upgrade_raises_and_adds_frontend_packages_from_025() {
+        let template = frontend_template_package_json().unwrap();
+        let map_owned = package_raises(FRONTEND_025, template).unwrap();
+        let map = raise_map(&map_owned);
+        assert_eq!(map["@stacks/clarinet-sdk"], (Some("3.21.0"), "4.3.0", true));
+        assert_eq!(map["@stacks/transactions"], (Some("^7"), "^7.8.0", false));
+        // Missing helpers the frontend imports are added to dependencies.
+        for name in ["@stacks/common", "@scure/bip32", "@scure/bip39"] {
+            let (from, _, dev) = map[name];
+            assert_eq!((from, dev), (None, false), "{name}");
+        }
+        // ^8 and ^7 already meet the template, and non-Stacks packages are untouched.
+        assert!(!map.contains_key("@stacks/connect"));
+        assert!(!map.contains_key("@stacks/network"));
+        assert!(!map.contains_key("next"));
+    }
+
+    #[test]
+    fn upgrade_leaves_current_newer_and_unparseable_specs_alone() {
+        assert!(package_raises(
+            DEFAULT_CONTRACTS_PACKAGE_JSON,
+            DEFAULT_CONTRACTS_PACKAGE_JSON
+        )
+        .unwrap()
+        .is_empty());
+        let template = frontend_template_package_json().unwrap();
+        assert!(package_raises(template, template).unwrap().is_empty());
+        let custom = r#"{"devDependencies": {
+            "@stacks/clarinet-sdk": "5.0.0", "@stacks/transactions": "workspace:*",
+            "vitest-environment-clarinet": "latest"}}"#;
+        assert!(package_raises(custom, DEFAULT_CONTRACTS_PACKAGE_JSON)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn upgrade_keeps_a_package_in_the_section_the_project_uses() {
+        // The project lists @stacks/transactions under dependencies, the template under devDependencies.
+        let project = r#"{"dependencies": {"@stacks/transactions": "7.6.0"},
+            "devDependencies": {"@stacks/clarinet-sdk": "4.3.0", "vitest-environment-clarinet": "^4.0.0"}}"#;
+        let raises = package_raises(project, DEFAULT_CONTRACTS_PACKAGE_JSON).unwrap();
+        assert_eq!(
+            raises,
+            vec![PackageRaise {
+                name: "@stacks/transactions".into(),
+                from: Some("7.6.0".into()),
+                to: "7.8.0".into(),
+                dev: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn upgrade_reports_a_package_json_it_cannot_read() {
+        assert!(package_raises("{ not json", DEFAULT_CONTRACTS_PACKAGE_JSON).is_err());
+    }
 
     #[test]
     fn project_name_accepts_simple_names() {

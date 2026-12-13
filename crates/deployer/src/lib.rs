@@ -438,6 +438,10 @@ async fn deploy_via_clarinet(
         step.fail();
         return Err(e);
     }
+    if let Err(e) = epochs::ensure_stacks_transactions_supports_clarity_7(contracts_dir, contract) {
+        step.fail();
+        return Err(e);
+    }
     step.finish();
 
     if dry_run {

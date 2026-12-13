@@ -119,7 +119,9 @@ Guide: https://scaffoldstacks.mintlify.app/mainnet.md
 stacksdapp upgrade
 ```
 
-Refreshes npm lockfiles, regenerates bindings, updates git hooks and agent skill. Safe to run after updating `stacksdapp` CLI.
+Refreshes npm lockfiles, raises Stacks packages older than the template, regenerates bindings, updates git hooks and agent skill. Safe to run after updating `stacksdapp` CLI.
+
+Project from 0.2.5 or earlier: after `upgrade`, set `clarity_version = 7` and `epoch = "4.1"` per contract, then `stacksdapp check && stacksdapp generate && stacksdapp test`.
 
 Guide: https://scaffoldstacks.mintlify.app/upgrade.md
 

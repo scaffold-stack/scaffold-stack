@@ -231,7 +231,7 @@ my-app/
 | `stacksdapp new <name>` | Scaffold a new monorepo workspace |
 | `stacksdapp init` | Adopt an existing Clarinet project in the current directory |
 | `stacksdapp doctor [--strict] [--json]` | Check prerequisites (Rust, Node, Clarinet, Docker, …) |
-| `stacksdapp upgrade` | Refresh dependencies and regenerate bindings |
+| `stacksdapp upgrade` | Refresh dependencies (raising Stacks packages to the template versions) and regenerate bindings |
 | `stacksdapp completions <shell>` | Print shell completions (`bash`, `zsh`, `fish`, `powershell`, `elvish`) |
 | `stacksdapp dev --network testnet` | Run frontend against testnet (no Docker) |
 | `stacksdapp dev --network mainnet` | Run frontend against mainnet (no Docker) |
